@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.IOException
 
 const val CHANNEL_DEALS = "deals"
 const val CHANNEL_WORK = "work"
@@ -28,12 +29,14 @@ class App : Application() {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     lateinit var store: Store
     lateinit var runner: Runner
+    lateinit var answers: SavedAnswers
     /** While the app is on screen the board shows a deal, so a manual check needs no notification. */
     var visible = false
 
     override fun onCreate() {
         super.onCreate()
         store = Store(filesDir)
+        answers = SavedAnswers(File(cacheDir, "answers"))
         runner = Runner(this)
         getSystemService(NotificationManager::class.java).createNotificationChannels(listOf(
             NotificationChannel(CHANNEL_DEALS, "Flight deals", NotificationManager.IMPORTANCE_HIGH),
@@ -94,10 +97,32 @@ class Store(private val dir: File) {
 
     fun saveHistory(key: String, h: History) = historyFile(key).save(h.write())
 
+    /** Times of the requests sent in the last hour. */
+    fun sent(): List<Long> = try { File(dir, "sent.txt").readLines().mapNotNull { it.toLongOrNull() } } catch (e: IOException) { emptyList() }
+    fun saveSent(times: List<Long>) = AtomicFile(File(dir, "sent.txt")).save(times.joinToString("\n"))
+
     private fun historyFile(key: String) = AtomicFile(File(dir, "history-$key.json"))
 
     private fun AtomicFile.save(text: String) {
         val out = startWrite()
         try { out.write(text.toByteArray()); finishWrite(out) } catch (e: Exception) { failWrite(out); throw e }
     }
+}
+
+/** One small file per answer. Losing them only costs a few requests. */
+class SavedAnswers(private val dir: File) : Answers {
+    override fun get(key: String, maxAge: Long): String? = try {
+        file(key).takeIf { System.currentTimeMillis() - it.lastModified() in 0 until maxAge }?.readText()
+    } catch (e: IOException) { null }
+
+    override fun put(key: String, answer: String) = try {
+        dir.mkdirs()
+        dir.listFiles()?.filter { System.currentTimeMillis() - it.lastModified() > Skiplagged.MAX_AGE }?.forEach { it.delete() }
+        file(key).writeText(answer)
+    } catch (e: IOException) { Log.w("SavedAnswers", "Not saved", e); Unit }
+
+    /** Drops every answer of one tool. */
+    fun forget(tool: String) { dir.listFiles()?.filter { it.name.startsWith(tool) }?.forEach { it.delete() } }
+
+    private fun file(key: String) = File(dir, key.replace(Regex("[^A-Za-z0-9_-]+"), "_"))
 }

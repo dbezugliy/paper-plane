@@ -241,6 +241,15 @@ fun Screen(app: App) = CompositionLocalProvider(LocalOverscrollConfiguration pro
     val state by app.store.state.collectAsState()
     val message by app.runner.message.collectAsState()
     BackHandler(tab != 0) { tab = 0 }
+    val idle = app.runner.progress.collectAsState().value == null
+    // While the app is open, finish a paused check right on time. Otherwise the job does it, a little later.
+    LifecycleResumeEffect(state.resume, state.pausedUntil, idle) {
+        val wait = if (idle && state.resume.isNotEmpty()) app.scope.launch {
+            delay((state.pausedUntil - System.currentTimeMillis()).coerceAtLeast(0) + 500)
+            CheckService.start(app, state.resume)
+        } else null
+        onPauseOrDispose { wait?.cancel() }
+    }
     Column(Modifier.fillMaxSize().background(Bg).safeDrawingPadding().padding(horizontal = 12.dp)) {
         Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), Arrangement.SpaceBetween, Alignment.CenterVertically) {
             T("PAPER PLANE", size = 18.sp, bold = true)
@@ -271,16 +280,17 @@ private fun BoardTab(app: App, state: AppState) {
         }
         if (s.destinations.isEmpty()) item { T("NO DESTINATIONS. ADD ONE IN CONFIG.", Dim) }
         items(s.destinations, key = { it.code }) { d ->
-            RouteCard(app, s.home, d, state.boards[d.code]?.takeIf { it.key == d.boardKey(s.home) }, p)
+            RouteCard(app, s.home, d, state.boards[d.code]?.takeIf { it.key == d.boardKey(s.home) }, p, state.pausedUntil.takeIf { d.code in state.resume })
         }
     }
 }
 
 @Composable
-private fun RouteCard(app: App, home: String, d: Destination, b: Board?, p: Runner.Progress?) {
+private fun RouteCard(app: App, home: String, d: Destination, b: Board?, p: Runner.Progress?, resumesAt: Long?) {
     val context = LocalContext.current
     var open by rememberSaveable(d.code) { mutableStateOf(false) }
     val f = b?.fare
+    val q = b?.quick
     val v = Deals.judge(d, b)
     val tone = if (v.deal) Alert else Ink
     Column(Modifier.fillMaxWidth().dashed(if (v.deal) Alert else Line).padding(12.dp), Arrangement.spacedBy(6.dp)) {
@@ -289,7 +299,7 @@ private fun RouteCard(app: App, home: String, d: Destination, b: Board?, p: Runn
                 T("$home > ${d.code}", tone, 18.sp, true, lines = 1)
                 if (place(d.code).isNotEmpty()) T(place(d.code), Dim, 12.sp, lines = 1)
             }
-            T(f?.let { "$${it.price}" } ?: "----", tone, 26.sp, true)
+            T(f?.let { "$${it.price}" } ?: q?.let { "~$${it.price}" } ?: "----", tone, 26.sp, true)
         }
         T(summary(d.plan), Dim, 12.sp)
         if (p?.code == d.code) {
@@ -311,7 +321,13 @@ private fun RouteCard(app: App, home: String, d: Destination, b: Board?, p: Runn
             }, tone, 13.sp, v.deal)
             if (f.hiddenCity) T("GET OFF AT ${f.toAirport}${f.ticketTo?.let { ", TICKET GOES ON TO $it" } ?: ""}. CARRY-ON ONLY.", Dim, 12.sp)
         }
+        if (f == null && q != null) {
+            T("LEAVE ${shortDate("${q.date}")}${if (q.nights > 0) "\nBACK  ${shortDate("${q.date.plusDays(q.nights.toLong())}")}\n${q.nights} NIGHTS" else ""}", Ink, 13.sp)
+            T("QUICK PRICE, NOT CONFIRMED YET${if (d.plan.filtered) ". IT MAY NOT FIT YOUR STOPS OR HIDDEN-CITY SETTING." else ""}", Dim, 12.sp)
+        }
         b?.error?.let { T("! ${it.uppercase()}", Alert, 12.sp) }
+        if (b?.partial == true) T("PARTIAL RESULT. ${if (resumesAt != null) "THE REST IS ON ITS WAY." else "CHECK AGAIN TO COMPLETE IT."}", Alert, 12.sp)
+        if (resumesAt != null && p == null) Countdown(resumesAt)
         T(if (b == null || b.checkedAt == 0L) "NOT CHECKED WITH THESE SETTINGS" else "CHECKED ${stamp(b.checkedAt)}", Dim, 12.sp)
         if (open) {
             Rule()
@@ -324,7 +340,8 @@ private fun RouteCard(app: App, home: String, d: Destination, b: Board?, p: Runn
             b.months.forEach { (m, price) -> T("${monthName(m)}  ${"$$price".padEnd(6)} ${"#".repeat((price * 14 / top).coerceAtLeast(1))}", Ink, 13.sp, lines = 1) }
         }
         Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(6.dp)) {
-            Key(if (p != null && d.code in p.waiting) "WAITING" else "CHECK", Modifier.weight(1f), enabled = p == null, label = "Check ${d.code}") { CheckService.start(context, listOf(d.code)) }
+            if (resumesAt != null && p == null) Key("CANCEL", Modifier.weight(1f), label = "Cancel ${d.code}") { app.runner.forget(d.code) }
+            else Key(if (p != null && d.code in p.waiting) "WAITING" else "CHECK", Modifier.weight(1f), enabled = p == null, label = "Check ${d.code}") { CheckService.start(context, listOf(d.code)) }
             Key(if (open) "CLOSE" else "DETAILS", Modifier.weight(1f), label = "Details for ${d.code}") { open = !open }
         }
         if (f != null) {
@@ -335,6 +352,14 @@ private fun RouteCard(app: App, home: String, d: Destination, b: Board?, p: Runn
             if (f.ticketTo == null && (f.hiddenCity || f.separateTickets)) T("GOOGLE MAY NOT SHOW THIS PRICE: ${if (f.hiddenCity) "IT IS A HIDDEN-CITY FARE" else "IT COMBINES SEPARATE TICKETS"}", Dim, 12.sp)
         }
     }
+}
+
+@Composable
+private fun Countdown(at: Long) {
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(at) { while (now < at) { delay(1000 - System.currentTimeMillis() % 1000); now = System.currentTimeMillis() } }
+    val left = ((at - now) / 1000).coerceAtLeast(0)
+    T("WAITING FOR SKIPLAGGED. CONTINUES IN ${if (left >= 3600) "${left / 3600}H " else ""}${"%02d:%02d".format(left / 60 % 60, left % 60)}", Alert, 12.sp, true)
 }
 
 /** Says where the usual price comes from, and lets the user put in their own. */

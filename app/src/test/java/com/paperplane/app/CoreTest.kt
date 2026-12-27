@@ -98,7 +98,7 @@ class CoreTest {
     }
     private fun RouteResult.deal(d: Destination = Destination("RIX")) = Deals.judge(d, board).deal
     private fun check(f: Fake, p: Plan = Plan(), d: Destination = Destination("RIX", plan = p), h: History = History(), on: LocalDate = today) =
-        Checker(f, {}) {}.check("ORD", d, h, on, 0)
+        Checker(f) {}.check("ORD", d, h, on, 0)
 
     @Test fun ordinaryPricesAreNotDeals() {
         val f = Fake({ 500 })
@@ -177,7 +177,7 @@ class CoreTest {
     @Test fun everythingSurvivesSaving() {
         val r = check(Fake({ if (it == day("2027-03-03")) 300 else 500 }))
         val s = AppState(Settings(destinations = listOf(Destination("RIX", 45, 350, 500, 900, Plan(0, "2027-01-01", "2027-02-01", 5, 9, 0, false)), Destination("SEA")), text = Tint(200, 10), lines = Tint(0, 100), alert = Tint(300, 50)), mapOf("RIX" to r.board, "SEA" to Board("k", 0, error = "x")),
-            listOf(LogLine(5, "a", true, "https://skiplagged.com/"), LogLine(6, "b")), mapOf("RIX" to listOf(Alerted(1, "2027-03-03", 300))), 77)
+            listOf(LogLine(5, "a", true, "https://skiplagged.com/"), LogLine(6, "b")), mapOf("RIX" to listOf(Alerted(1, "2027-03-03", 300))), 77, listOf("SEA"), 2)
         assertEquals(s, Json.read(Json.write(s)))
         assertEquals(r.history, History.read(r.history.write()))
     }
@@ -191,20 +191,97 @@ class CoreTest {
             }
         }
         val slept = mutableListOf<Long>()
-        fun run(f: FareSource) = Checker(f, { slept += it }) {}.check("ORD", Destination("RIX"), History(), today, 0)
+        fun run(f: FareSource) = Checker(f) { slept += it }.check("ORD", Destination("RIX"), History(), today, 0)
         assertNotNull(run(flaky(2, 3)).board.fare)
-        assertEquals(listOf(10_000L, 30_000L), slept)
-        assertThrows(SlowDownException::class.java) { run(flaky(3, 3)) }
+        assertEquals(listOf(4_000L, 6_000L), slept)
+        assertNotNull(run(flaky(6, 3)).stopped)
         slept.clear()
-        assertThrows(SlowDownException::class.java) { run(flaky(1, 600)) }
+        assertNotNull(run(flaky(1, 600)).stopped)
         assertTrue(slept.isEmpty())
+    }
+
+    /** Refuses everything after [allowed] requests. */
+    private class Limited(val real: FareSource, var allowed: Int, val refusal: () -> Exception = { SlowDownException(1800, "Too many requests") }) : FareSource {
+        private fun <T> one(f: () -> T): T { if (allowed-- <= 0) throw refusal(); return f() }
+        override fun calendar(from: String, to: String, around: LocalDate, nights: Int) = one { real.calendar(from, to, around, nights) }
+        override fun returns(from: String, to: String, leave: LocalDate, nights: Int) = one { real.returns(from, to, leave, nights) }
+        override fun search(from: String, to: String, date: LocalDate, nights: Int, plan: Plan) = one { real.search(from, to, date, nights, plan) }
+        override fun resolve(name: String) = name
+    }
+
+    @Test fun aCheckCutShortKeepsWhatItFound() {
+        val d = Destination("SEA", plan = Plan(nightsMin = 3, nightsMax = 6, maxStops = 0))
+        fun run(allowed: Int) = Checker(Limited(Fake({ 200 }, { 300 }), allowed)) {}.check("ORD", d, History(), today, 9)
+        assertThrows(SlowDownException::class.java) { run(0) }
+        // 4 calendars, 2 return calendars, 2 searches, 3 samples.
+        for (n in 1..10) {
+            val r = run(n)
+            assertTrue("$n", r.stopped is SlowDownException && r.board.partial && r.board.error == null)
+            assertTrue("$n", r.board.months.isNotEmpty() && r.history.calendar.getValue(today).isNotEmpty())
+            assertEquals("$n", n >= 7, r.board.fare != null)
+            assertEquals("$n", n < 7, r.board.quick != null)
+        }
+        assertEquals(300, run(10).board.usual)
+        assertFalse(run(11).board.partial)
+        val offline = Checker(Limited(Fake({ 200 }), 5) { IOException("offline") }) {}.check("ORD", d, History(), today, 9)
+        assertTrue(offline.stopped is IOException && offline.board.partial)
+    }
+
+    @Test fun aPartialResultNeverHidesAnEarlierFare() {
+        val fare = Fake({ 300 }).search("ORD", "SEA", day("2027-03-03"), 0, Plan())[0]
+        val old = Board("k", 5, fare, 400, Basis(1, 2, 3, 4, false), listOf("2027-01" to 1, "2027-02" to 2))
+        val quick = Board("k", 9, months = listOf("2027-02" to 7), partial = true, quick = Quick(7, today, 0))
+        val both = quick.over(old)
+        assertEquals(listOf(fare, 400, 5L, null, true), listOf(both.fare, both.usual, both.checkedAt, both.quick, both.partial))
+        assertEquals(listOf("2027-01" to 1, "2027-02" to 7), both.months)
+        assertEquals(quick, quick.over(old.copy(key = "other")))
+        assertEquals(250, quick.copy(fare = fare.copy(price = 250)).over(old).fare!!.price)
+        assertEquals(both, Json.read(Json.write(AppState(boards = mapOf("SEA" to both)))).boards["SEA"])
+    }
+
+    @Test fun continuingAsksOnlyForWhatIsMissing() {
+        val known = mutableMapOf<String, String>()
+        val answers = object : Answers {
+            override fun get(key: String, maxAge: Long) = known[key]
+            override fun put(key: String, answer: String) { known[key] = answer }
+        }
+        var room = 5
+        var posts = 0
+        val source = Skiplagged(answers, { if (room-- <= 0) throw SlowDownException(1800, "full", own = true) }) { posts++
+            recorded(if ("flights_search" in it) "search" else "calendar") }
+        fun run() = Checker(source) {}.check("ORD", Destination("TYO", plan = Plan(maxStops = 0)), History(), today, 9)
+        assertTrue(run().board.partial)
+        assertEquals(5, posts)
+        room = 100
+        assertFalse(run().board.partial)
+        val all = posts
+        run()
+        assertEquals("nothing is asked twice", all, posts)
+        assertEquals(known.size, posts)
+        // Refusals are not remembered.
+        known.clear()
+        assertThrows(SlowDownException::class.java) { Skiplagged(answers) { """{"result":{"isError":true,"content":[{"text":"Too many requests"}]}}""" }.resolve("x") }
+        assertTrue(known.isEmpty())
+    }
+
+    @Test fun neverMoreThanFortyRequestsAnHour() {
+        var now = 0L
+        var saved = emptyList<Long>()
+        val all = mutableListOf<Long>()
+        repeat(200) {
+            // A new one each time, as if the app restarted.
+            val pace = Pace({ now }, { now += it }, saved) { saved = it }
+            try { pace.next(); all += now } catch (e: SlowDownException) { assertTrue(e.own); now += e.seconds * 1000 }
+        }
+        assertTrue(all.size > 150)
+        assertTrue(all.all { t -> all.count { it in t until t + 3_600_000 } <= 40 })
     }
 
     @Test fun neverMoreThanEightRequestsAMinute() {
         var now = 0L
         val sent = mutableListOf<Long>()
         val pace = Pace({ now }, { now += it })
-        repeat(45) { pace.next(); sent += now; now += 300 }
+        repeat(40) { pace.next(); sent += now; now += 300 }
         assertTrue(sent.all { t -> sent.count { it in t until t + 60_000 } <= 8 })
         assertTrue("one route stays quick", sent[5] < 10_000)
     }

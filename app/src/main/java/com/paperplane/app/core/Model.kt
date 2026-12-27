@@ -106,6 +106,9 @@ data class Fare(
 /** The prices behind a usual price. */
 data class Basis(val low: Int, val high: Int, val count: Int, val days: Int, val live: Boolean)
 
+/** A price from the calendar that no live search has confirmed. */
+data class Quick(val price: Int, val date: LocalDate, val nights: Int)
+
 /** What the board shows for one destination. */
 data class Board(
     val key: String,
@@ -117,7 +120,19 @@ data class Board(
     /** Cheapest quick price per travel month, "2027-02" to dollars. */
     val months: List<Pair<String, Int>> = emptyList(),
     val error: String? = null,
-)
+    /** The check was cut short. What it found so far still counts. */
+    val partial: Boolean = false,
+    /** Shown when a check was cut short before any live search. */
+    val quick: Quick? = null,
+) {
+    /** Fills the gaps of a check that was cut short with what [old] knew. */
+    fun over(old: Board?): Board {
+        if (!partial || old == null || old.key != key) return this
+        val both = copy(months = (old.months.toMap() + months.toMap()).toList().sortedBy { it.first })
+        if (fare != null || old.fare == null) return both
+        return both.copy(checkedAt = old.checkedAt, fare = old.fare, usual = old.usual, basis = old.basis, quick = null)
+    }
+}
 
 data class LogLine(val at: Long, val text: String, val deal: Boolean = false, val link: String? = null)
 
@@ -131,6 +146,10 @@ data class AppState(
     val alerted: Map<String, List<Alerted>> = emptyMap(),
     /** No requests before this time: Skiplagged asked us to wait. */
     val pausedUntil: Long = 0,
+    /** Routes to finish once the pause is over. */
+    val resume: List<String> = emptyList(),
+    /** Pauses in a row without finishing a route. Each one makes the next wait longer. */
+    val strikes: Int = 0,
 )
 
 object Json {
@@ -148,7 +167,7 @@ object Json {
         put("alerted", JSONObject().apply {
             s.alerted.forEach { (k, v) -> put(k, JSONArray(v.map { JSONObject().put("at", it.at).put("date", it.date).put("price", it.price) })) }
         })
-        put("pausedUntil", s.pausedUntil)
+        put("pausedUntil", s.pausedUntil); put("resume", JSONArray(s.resume)); put("strikes", s.strikes)
     }.toString()
 
     fun read(text: String): AppState {
@@ -175,6 +194,8 @@ object Json {
                 getJSONArray(k).objects().map { Alerted(it.getLong("at"), it.getString("date"), it.getInt("price")) }
             },
             pausedUntil = o.optLong("pausedUntil"),
+            resume = o.optJSONArray("resume")?.let { a -> List(a.length()) { a.getString(it) } } ?: emptyList(),
+            strikes = o.optInt("strikes"),
         )
     }
 
@@ -192,7 +213,8 @@ object Json {
     )
 
     private fun board(b: Board) = JSONObject().put("key", b.key).put("checkedAt", b.checkedAt).putOpt("usual", b.usual)
-        .putOpt("error", b.error)
+        .putOpt("error", b.error).put("partial", b.partial)
+        .putOpt("quick", b.quick?.let { JSONObject().put("price", it.price).put("date", "${it.date}").put("nights", it.nights) })
         .putOpt("basis", b.basis?.let { JSONObject().put("low", it.low).put("high", it.high).put("count", it.count).put("days", it.days).put("live", it.live) })
         .put("months", JSONArray(b.months.map { JSONObject().put("m", it.first).put("p", it.second) }))
         .putOpt("fare", b.fare?.let { f ->
@@ -211,6 +233,7 @@ object Json {
         },
         o.int("usual"), o.optJSONObject("basis")?.let { Basis(it.getInt("low"), it.getInt("high"), it.getInt("count"), it.getInt("days"), it.getBoolean("live")) },
         o.optJSONArray("months").objects().map { it.getString("m") to it.getInt("p") }, o.str("error"),
+        o.optBoolean("partial"), o.optJSONObject("quick")?.let { Quick(it.getInt("price"), LocalDate.parse(it.getString("date")), it.getInt("nights")) },
     )
 
     private fun <T> JSONObject?.entries(read: JSONObject.(String) -> T): Map<String, T> =

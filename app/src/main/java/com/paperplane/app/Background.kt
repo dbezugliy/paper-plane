@@ -22,7 +22,9 @@ class AutoCheckJob : JobService() {
     override fun onStartJob(params: JobParameters): Boolean {
         work = app.scope.launch {
             val ok = try {
-                app.runner.run(app.store.state.value.settings.destinations.map { it.code }, manual = false)
+                val st = app.store.state.value
+                if (params.jobId == RESUME) st.resume.isEmpty() || app.runner.run(st.resume, manual = false)
+                else app.runner.run(st.settings.destinations.map { it.code }, manual = false, routine = true)
             } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { Log.e("AutoCheckJob", "Check failed", e); true }
             jobFinished(params, !ok)
         }
@@ -33,6 +35,17 @@ class AutoCheckJob : JobService() {
 
     companion object {
         private const val ID = 1
+        private const val RESUME = 2
+
+        /** Finishes what a pause cut short, at [at] or soon after. */
+        fun resume(app: App, at: Long) {
+            val wait = (at - System.currentTimeMillis()).coerceAtLeast(0) + 1000
+            app.getSystemService(JobScheduler::class.java).schedule(JobInfo.Builder(RESUME, ComponentName(app, AutoCheckJob::class.java))
+                .setMinimumLatency(wait)
+                .setOverrideDeadline(wait + 5 * 60_000L)   // without it Android may hold the job back for half an hour
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .setPersisted(true).build())
+        }
 
         /** Safe to call any time: an unchanged schedule is left alone, so opening the app never restarts the clock. */
         fun schedule(app: App) {

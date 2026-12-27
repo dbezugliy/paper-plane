@@ -23,11 +23,22 @@ interface FareSource {
 
 /** The source understood us but has no answer, such as an unknown airport. */
 class SourceException(message: String) : Exception(message)
-/** The source wants us to stop asking for a while. */
-class SlowDownException(val seconds: Long, message: String) : Exception(message)
+/** The source wants us to stop asking for a while, or we do so ourselves ([own]) to stay under its limit. */
+class SlowDownException(val seconds: Long, message: String, val own: Boolean = false) : Exception(message)
+
+/** Remembers answers for a while, so that nothing is asked twice. */
+interface Answers {
+    fun get(key: String, maxAge: Long): String?
+    fun put(key: String, answer: String)
+
+    object None : Answers {
+        override fun get(key: String, maxAge: Long): String? = null
+        override fun put(key: String, answer: String) {}
+    }
+}
 
 /** Skiplagged's public server for assistants: https://skiplagged.github.io/mcp/ */
-class Skiplagged(private val post: (String) -> String = ::httpPost) : FareSource {
+class Skiplagged(private val answers: Answers = Answers.None, private val pause: () -> Unit = {}, private val post: (String) -> String = ::httpPost) : FareSource {
 
     override fun calendar(from: String, to: String, around: LocalDate, nights: Int): Map<LocalDate, Int> {
         val args = JSONObject().put("origin", from).put("destination", to).put("departureDate", "$around")
@@ -50,7 +61,7 @@ class Skiplagged(private val post: (String) -> String = ::httpPost) : FareSource
             .put("sort", "price").put("limit", 5).put("includeHiddenCity", plan.hiddenCity)
             .put("maxStops", listOf("none", "one", "many")[plan.maxStops.coerceIn(0, 2)])
         if (nights > 0) args.put("returnDate", "${date.plusDays(nights.toLong())}")
-        return parse { call("sk_flights_search", args).getJSONArray("flights").objects().map(::fare) }
+        return parse { call(SEARCH, args).getJSONArray("flights").objects().map(::fare) }
             .filter { it.price > 0 && it.stops <= (if (plan.maxStops >= 2) 99 else plan.maxStops) && (plan.hiddenCity || !it.hiddenCity) }
             .sortedBy { it.price }
             // Some round trips leave the return flight open and only give the total.
@@ -89,6 +100,9 @@ class Skiplagged(private val post: (String) -> String = ::httpPost) : FareSource
     private fun JSONObject.dollars(first: String, second: String) = (if (has(first)) getDouble(first) else getDouble(second)).roundToInt()
 
     private fun call(tool: String, args: JSONObject): JSONObject {
+        val key = "$tool $args"
+        answers.get(key, MAX_AGE)?.let { try { return JSONObject(it) } catch (e: JSONException) { } }   // damaged: ask again
+        pause()
         val body = JSONObject().put("jsonrpc", "2.0").put("id", 1).put("method", "tools/call")
             .put("params", JSONObject().put("name", tool).put("arguments", args))
         val text = post(body.toString())
@@ -102,7 +116,7 @@ class Skiplagged(private val post: (String) -> String = ::httpPost) : FareSource
             waitSeconds(why)?.let { throw SlowDownException(it, why) }
             throw SourceException(why)
         }
-        return result.getJSONObject("structuredContent")
+        return result.getJSONObject("structuredContent").also { answers.put(key, "$it") }
     }
 
     private fun <T> parse(block: () -> T): T = try { block() } catch (e: Exception) {
@@ -111,6 +125,9 @@ class Skiplagged(private val post: (String) -> String = ::httpPost) : FareSource
     }
 
     companion object {
+        const val MAX_AGE = 6 * 3_600_000L
+        /** Live searches start with this. Once a route is finished they are forgotten, so the next check is live again. */
+        const val SEARCH = "sk_flights_search"
         const val URL = "https://mcp.skiplagged.com/mcp"
 
         /** Seconds to wait if the message says the server is busy or a limit was reached, otherwise null. */

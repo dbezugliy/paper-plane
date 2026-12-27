@@ -21,7 +21,11 @@ With "hidden-city off" or a stop limit, the quick prices don't apply because the
 
 ## Fare source
 
-Prices come from Skiplagged's public server for assistants, https://skiplagged.github.io/mcp/. It is free, needs no key, and limits requests. The app stays at 8 requests a minute or fewer, and stops when asked to wait. Everything specific to Skiplagged is in `core/Skiplagged.kt`, behind the `FareSource` interface.
+Prices come from Skiplagged's public server for assistants, https://skiplagged.github.io/mcp/. It is free, needs no key, and limits requests. The app stays at 8 requests a minute and 40 an hour or fewer. The real hourly limit is not published, so 40 is a guess.
+
+When a check is cut short, by a limit or a lost connection, what it found is kept and shown as a partial result. After a limit the app continues by itself once the wait is over. Answers are saved for up to 6 hours, so continuing only asks for what is missing. Live searches are forgotten once a route is finished, so the next check is live again.
+
+Everything specific to Skiplagged is in `core/Skiplagged.kt`, behind the `FareSource` interface.
 
 ## Releasing an update
 
