@@ -65,6 +65,8 @@ data class Destination(
 /** A hue of 0 to 359, and a strength of 0 (white) to 100. */
 data class Tint(val hue: Int = 141, val strength: Int = 64)
 
+val AMBER = Tint(38, 70)
+
 data class Settings(
     val home: String = "ORD",
     val destinations: List<Destination> = listOf("RIX", "ICN", "TYO", "SEA").map { Destination(it) },
@@ -72,6 +74,8 @@ data class Settings(
     val everyHours: Int = 24,
     val text: Tint = Tint(),
     val lines: Tint = Tint(),
+    /** Deals, running checks and warnings. */
+    val alert: Tint = AMBER,
 )
 
 fun parseDate(s: String): LocalDate? = try { LocalDate.parse(s.trim()) } catch (e: Exception) { null }
@@ -133,7 +137,7 @@ object Json {
     fun write(s: AppState): String = JSONObject().apply {
         put("settings", JSONObject().apply {
             val c = s.settings
-            put("home", c.home); put("everyHours", c.everyHours); put("text", tint(c.text)); put("lines", tint(c.lines))
+            put("home", c.home); put("everyHours", c.everyHours); put("text", tint(c.text)); put("lines", tint(c.lines)); put("alert", tint(c.alert))
             put("destinations", JSONArray(c.destinations.map { d ->
                 plan(d.plan).put("code", d.code).put("percent", d.percent)
                     .putOpt("cap", d.cap).putOpt("ownOneWay", d.ownOneWay).putOpt("ownReturn", d.ownReturn)
@@ -153,6 +157,9 @@ object Json {
         // Up to version 1.1.0 there was one plan and one color for everything.
         val shared = plan(c, Plan())
         val color = Tint(c.optInt("hue", 141), c.optInt("strength", 64))
+        val text = c.optJSONObject("text")?.let(::tint) ?: color
+        // Up to version 1.2.0 alerts were amber, or blue next to orange text.
+        val alert = if (text.hue in 20..65 && text.strength > 25) Tint(195, 64) else AMBER
         return AppState(
             settings = Settings(
                 home = c.optString("home", "ORD"),
@@ -160,7 +167,7 @@ object Json {
                     Destination(it.getString("code"), it.optInt("percent", 30), it.int("cap"), it.int("ownOneWay"), it.int("ownReturn"), plan(it, shared))
                 },
                 everyHours = c.optInt("everyHours", 24),
-                text = c.optJSONObject("text")?.let(::tint) ?: color, lines = c.optJSONObject("lines")?.let(::tint) ?: color,
+                text = text, lines = c.optJSONObject("lines")?.let(::tint) ?: color, alert = c.optJSONObject("alert")?.let(::tint) ?: alert,
             ),
             boards = o.optJSONObject("boards").entries { getJSONObject(it).let(::board) },
             log = o.optJSONArray("log").objects().map { LogLine(it.getLong("at"), it.getString("text"), it.optBoolean("deal"), it.str("link")) },

@@ -4,12 +4,14 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.app.NotificationManager
+import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings as SystemSettings
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.LocalOverscrollConfiguration
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -39,23 +41,29 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.paperplane.app.core.*
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import kotlin.math.roundToInt
@@ -67,6 +75,8 @@ private class Shades(t: Tint) {
     val main = Color.hsv(t.hue.toFloat(), t.strength / 100f, 1f)
     val dim = darker(0.66f, 0.15f)
     val line = darker(0.42f, 0.05f)
+    /** Dark enough to read any text on. */
+    val fill = generateSequence(0.34f) { it - 0.02f }.map { lerp(Color.Black, main, it) }.first { it.luminance() < 0.035f }
 
     private fun darker(by: Float, least: Float): Color {
         var f = by
@@ -74,26 +84,25 @@ private class Shades(t: Tint) {
         return lerp(Color.Black, main, f.coerceAtMost(1f))
     }
 }
+/** Three colors, each with one job: [text] is every word, [lines] every border and divider, [alert] whatever needs a look. */
 private class Colors(s: Settings) {
     val text = Shades(s.text)
     val lines = Shades(s.lines)
-    /** Deals must stand out, so they turn blue when the text itself is orange or yellow. */
-    val deal = if (s.text.hue in 20..65 && s.text.strength > 25) Color(0xFF5CD6FF) else Color(0xFFFFB84D)
+    val alert = Shades(s.alert)
 }
 private var colors by mutableStateOf(Colors(Settings()))
 fun showColors(s: Settings) { colors = Colors(s) }
 
-private val Green get() = colors.text.main
+private val Ink get() = colors.text.main
 private val Dim get() = colors.text.dim
 private val Edge get() = colors.lines.main
 private val Line get() = colors.lines.line
-private val Amber get() = colors.deal
-private val Red = Color(0xFFFF7A6B)
+private val Alert get() = colors.alert.main
 
 // ---- Pieces ----
 
 @Composable
-private fun T(text: String, color: Color = Green, size: TextUnit = 14.sp, bold: Boolean = false, modifier: Modifier = Modifier, lines: Int = Int.MAX_VALUE) =
+private fun T(text: String, color: Color = Ink, size: TextUnit = 14.sp, bold: Boolean = false, modifier: Modifier = Modifier, lines: Int = Int.MAX_VALUE) =
     BasicText(text, modifier, TextStyle(color, size, if (bold) FontWeight.Bold else FontWeight.Normal, fontFamily = FontFamily.Monospace),
         maxLines = lines, overflow = TextOverflow.Ellipsis)
 
@@ -107,19 +116,51 @@ private fun Rule() = Spacer(Modifier.fillMaxWidth().height(1.dp).drawBehind {
     drawLine(Line, Offset(0f, 0f), Offset(size.width, 0f), 1.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 4.dp.toPx())))
 })
 
-/** Inverts the moment it is touched. No ripple, no fade. */
+/** The label is always in the text color and the border in the lines color. A chosen or touched key is filled with a dark shade and gets a solid border. */
 @Composable
-private fun Key(text: String, modifier: Modifier = Modifier, on: Boolean = false, enabled: Boolean = true, color: Color = Edge, label: String = text, onClick: () -> Unit) {
+private fun Key(text: String, modifier: Modifier = Modifier, on: Boolean = false, enabled: Boolean = true, quiet: Boolean = false, alert: Boolean = false, label: String = text, onClick: () -> Unit) {
     val touch = remember { MutableInteractionSource() }
     val pressed by touch.collectIsPressedAsState()
     val solid = on || pressed
+    val lines = if (alert) colors.alert else colors.lines
+    val words = if (alert) colors.alert else colors.text
     Box(
-        modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).background(if (solid) color else Bg).dashed(if (enabled) color else Line)
+        modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).background(if (solid) lines.fill else Bg)
+            .then(if (solid) Modifier.border(2.dp, lines.main) else Modifier.dashed(if (enabled && !quiet) lines.main else lines.line))
             .clickable(touch, null, enabled, role = Role.Button, onClick = onClick)
             .semantics { contentDescription = label; selected = on }
             .padding(horizontal = 10.dp),
         Alignment.Center,
-    ) { T(text, if (solid) (if (color.luminance() < 0.18f) Color.White else Bg) else if (enabled) color else Line, 13.sp, true, lines = 1) }
+    ) { T(text, if (!enabled) words.line else if (quiet) words.dim else words.main, 13.sp, true, lines = 1) }
+}
+
+/** Runs only while a check does, and only while it is on screen. */
+@Composable
+private fun SonarScreen(code: String) {
+    var step by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) { while (true) { withFrameMillis { }; delay(90); step++ } }
+    val shades = colors.alert
+    val seed = remember { (code + System.nanoTime()).hashCode() }
+    val picture = remember(step, shades) {
+        buildAnnotatedString {
+            Sonar.frame(step, seed).forEachIndexed { r, row ->
+                if (r > 0) append('\n')
+                var i = 0
+                while (i < row.size) {
+                    val glow = row[i].glow
+                    val from = i
+                    while (i < row.size && row[i].glow == glow) i++
+                    val shade = when (glow) { Sonar.Glow.BRIGHT -> shades.main; Sonar.Glow.TRAIL -> shades.dim; Sonar.Glow.FRAME -> shades.line }
+                    withStyle(SpanStyle(shade)) { for (k in from until i) append(row[k].char) }
+                }
+            }
+        }
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth().clearAndSetSemantics { contentDescription = "Checking $code" }, Alignment.Center) {
+        // A monospace character is 0.6 as wide as the text is high. Fill the box, whatever the phone's font size is.
+        val size = with(LocalDensity.current) { minOf(maxWidth / (Sonar.COLS * 0.605f), 15.dp).toSp() }
+        BasicText(picture, style = TextStyle(fontSize = size, lineHeight = size * 1.2f, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold), softWrap = false)
+    }
 }
 
 @Composable
@@ -132,8 +173,8 @@ private fun <V> Choice(options: List<Pair<String, V>>, value: V, onPick: (V) -> 
 private fun Field(value: String, hint: String, modifier: Modifier = Modifier, number: Boolean = false, bad: Boolean = false, before: String = "", after: String = "", label: String = hint, onDone: () -> Unit = {}, onChange: (String) -> Unit) {
     val keyboard = LocalSoftwareKeyboardController.current
     BasicTextField(
-        value, onChange, modifier.heightIn(min = 48.dp).dashed(if (bad) Red else colors.lines.dim).padding(horizontal = 10.dp).semantics { contentDescription = label },
-        textStyle = TextStyle(Green, 14.sp, fontFamily = FontFamily.Monospace), singleLine = true, cursorBrush = SolidColor(Green),
+        value, onChange, modifier.heightIn(min = 48.dp).dashed(if (bad) Alert else colors.lines.dim).padding(horizontal = 10.dp).semantics { contentDescription = label },
+        textStyle = TextStyle(Ink, 14.sp, fontFamily = FontFamily.Monospace), singleLine = true, cursorBrush = SolidColor(Ink),
         keyboardOptions = KeyboardOptions(KeyboardCapitalization.Characters, false, if (number) KeyboardType.Number else KeyboardType.Text, ImeAction.Done),
         keyboardActions = KeyboardActions(onDone = { onDone(); keyboard?.hide() }),
         decorationBox = { inner -> Row(Modifier.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -184,6 +225,13 @@ private fun summary(p: Plan): String = listOfNotNull(
 
 private fun Context.go(intent: Intent, app: App) = try { startActivity(intent) } catch (e: ActivityNotFoundException) { app.runner.message.value = "NO APP CAN OPEN THIS" }
 
+/** Opens this app's own battery page, or its general page on phones without one. */
+private fun Context.batterySettings(app: App) {
+    val me = Uri.fromParts("package", packageName, null)
+    try { startActivity(Intent("android.settings.VIEW_ADVANCED_POWER_USAGE_DETAIL", me)) }
+    catch (e: Exception) { go(Intent(SystemSettings.ACTION_APPLICATION_DETAILS_SETTINGS, me), app) }
+}
+
 // ---- Screens ----
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -197,13 +245,13 @@ fun Screen(app: App) = CompositionLocalProvider(LocalOverscrollConfiguration pro
         Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), Arrangement.SpaceBetween, Alignment.CenterVertically) {
             T("PAPER PLANE", size = 18.sp, bold = true)
             val hours = state.settings.everyHours
-            Key(when (hours) { 0 -> "AUTO OFF"; 12 -> "AUTO 2X/DAY"; else -> "AUTO DAILY" }, color = if (hours == 0) colors.lines.dim else Edge) {
+            Key(when (hours) { 0 -> "AUTO OFF"; 12 -> "AUTO 2X/DAY"; else -> "AUTO DAILY" }, quiet = hours == 0) {
                 app.store.update { it.copy(settings = it.settings.copy(everyHours = when (hours) { 24 -> 12; 12 -> 0; else -> 24 })) }
                 AutoCheckJob.schedule(app)
             }
         }
         Choice(listOf("BOARD" to 0, "LOG" to 1, "CONFIG" to 2), tab) { tab = it; app.runner.message.value = null }
-        message?.let { T("! ${it.uppercase()}", Amber, 13.sp, modifier = Modifier.padding(top = 10.dp)) }
+        message?.let { T("! ${it.uppercase()}", Alert, 13.sp, modifier = Modifier.padding(top = 10.dp)) }
         Spacer(Modifier.height(10.dp))
         when (tab) { 0 -> BoardTab(app, state); 1 -> LogTab(app, state); else -> ConfigTab(app, state) }
     }
@@ -217,8 +265,9 @@ private fun BoardTab(app: App, state: AppState) {
     val p = progress
     LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 16.dp)) {
         item(key = "all") {
-            if (p != null) Key("CHECKING ${p.code} ${p.index}/${p.total}   [STOP]", Modifier.fillMaxWidth(), color = Amber, label = "Stop checking") { app.runner.stop() }
-            else Key("CHECK ALL", Modifier.fillMaxWidth(), enabled = s.destinations.isNotEmpty()) { CheckService.start(context, s.destinations.map { it.code }) }
+            // Several routes can take minutes, and the one being checked may be off the screen.
+            if (p != null && p.total > 1) Key("STOP ALL", Modifier.fillMaxWidth()) { app.runner.stop() }
+            else Key("CHECK ALL", Modifier.fillMaxWidth(), enabled = p == null && s.destinations.isNotEmpty()) { CheckService.start(context, s.destinations.map { it.code }) }
         }
         if (s.destinations.isEmpty()) item { T("NO DESTINATIONS. ADD ONE IN CONFIG.", Dim) }
         items(s.destinations, key = { it.code }) { d ->
@@ -233,8 +282,8 @@ private fun RouteCard(app: App, home: String, d: Destination, b: Board?, p: Runn
     var open by rememberSaveable(d.code) { mutableStateOf(false) }
     val f = b?.fare
     val v = Deals.judge(d, b)
-    val tone = if (v.deal) Amber else Green
-    Column(Modifier.fillMaxWidth().dashed(if (v.deal) Amber else Line).padding(12.dp), Arrangement.spacedBy(6.dp)) {
+    val tone = if (v.deal) Alert else Ink
+    Column(Modifier.fillMaxWidth().dashed(if (v.deal) Alert else Line).padding(12.dp), Arrangement.spacedBy(6.dp)) {
         Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 T("$home > ${d.code}", tone, 18.sp, true, lines = 1)
@@ -243,6 +292,14 @@ private fun RouteCard(app: App, home: String, d: Destination, b: Board?, p: Runn
             T(f?.let { "$${it.price}" } ?: "----", tone, 26.sp, true)
         }
         T(summary(d.plan), Dim, 12.sp)
+        if (p?.code == d.code) {
+            Rule()
+            SonarScreen(d.code)
+            T("SCANNING${if (p.total > 1) " ${p.index}/${p.total}" else ""}", Alert, 13.sp, true, Modifier.align(Alignment.CenterHorizontally))
+            Rule()
+            Key("STOP", Modifier.fillMaxWidth(), alert = true, label = "Stop checking") { app.runner.stop() }
+            return@Column
+        }
         if (f != null) {
             T("LEAVE ${moment(f.departs)}${f.returns?.let { "\nBACK  ${moment(it)}\n${f.nights} NIGHTS" } ?: ""}", tone, 13.sp)
             T(describe(f), Dim, 12.sp)
@@ -254,7 +311,7 @@ private fun RouteCard(app: App, home: String, d: Destination, b: Board?, p: Runn
             }, tone, 13.sp, v.deal)
             if (f.hiddenCity) T("GET OFF AT ${f.toAirport}${f.ticketTo?.let { ", TICKET GOES ON TO $it" } ?: ""}. CARRY-ON ONLY.", Dim, 12.sp)
         }
-        b?.error?.let { T("! ${it.uppercase()}", Red, 12.sp) }
+        b?.error?.let { T("! ${it.uppercase()}", Alert, 12.sp) }
         T(if (b == null || b.checkedAt == 0L) "NOT CHECKED WITH THESE SETTINGS" else "CHECKED ${stamp(b.checkedAt)}", Dim, 12.sp)
         if (open) {
             Rule()
@@ -264,16 +321,16 @@ private fun RouteCard(app: App, home: String, d: Destination, b: Board?, p: Runn
             Rule()
             T("CHEAPEST PER MONTH${if (d.plan.roundTrip) ", ${d.plan.nights} NIGHTS" else ""}${if (d.plan.filtered) ", ANY FLIGHT" else ""}", Dim, 12.sp)
             val top = b.months.maxOf { it.second }
-            b.months.forEach { (m, price) -> T("${monthName(m)}  ${"$$price".padEnd(6)} ${"#".repeat((price * 14 / top).coerceAtLeast(1))}", Green, 13.sp, lines = 1) }
+            b.months.forEach { (m, price) -> T("${monthName(m)}  ${"$$price".padEnd(6)} ${"#".repeat((price * 14 / top).coerceAtLeast(1))}", Ink, 13.sp, lines = 1) }
         }
         Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(6.dp)) {
-            Key(if (p?.code == d.code) "..." else "CHECK", Modifier.weight(1f), enabled = p == null, label = "Check ${d.code}") { CheckService.start(context, listOf(d.code)) }
+            Key(if (p != null && d.code in p.waiting) "WAITING" else "CHECK", Modifier.weight(1f), enabled = p == null, label = "Check ${d.code}") { CheckService.start(context, listOf(d.code)) }
             Key(if (open) "CLOSE" else "DETAILS", Modifier.weight(1f), label = "Details for ${d.code}") { open = !open }
         }
         if (f != null) {
             Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(6.dp)) {
-                Key("SKIPLAGGED", Modifier.weight(1f), color = tone, label = "Open ${d.code} on Skiplagged") { context.go(browse(f.link), app) }
-                Key("GOOGLE", Modifier.weight(1f), color = tone, label = "Open ${d.code} on Google Flights") { context.go(browse(googleFlights(home, d.code, f)), app) }
+                Key("SKIPLAGGED", Modifier.weight(1f), label = "Open ${d.code} on Skiplagged") { context.go(browse(f.link), app) }
+                Key("GOOGLE", Modifier.weight(1f), label = "Open ${d.code} on Google Flights") { context.go(browse(googleFlights(home, d.code, f)), app) }
             }
             if (f.ticketTo == null && (f.hiddenCity || f.separateTickets)) T("GOOGLE MAY NOT SHOW THIS PRICE: ${if (f.hiddenCity) "IT IS A HIDDEN-CITY FARE" else "IT COMBINES SEPARATE TICKETS"}", Dim, 12.sp)
         }
@@ -291,9 +348,9 @@ private fun UsualPrice(app: App, d: Destination, b: Board?, v: Deals.Verdict) {
         k == null || b.usual == null -> "NOT KNOWN YET. RUN A CHECK."
         k.live -> "$${b.usual} IS THE MIDDLE OF ${k.count} PRICES FOR FLIGHTS THAT FIT YOUR SETTINGS, SPREAD OVER YOUR TRAVEL DATES, FROM ${if (k.days == 1) "1 DAY" else "${k.days} DAYS"} OF CHECKS. LOWEST $${k.low}, HIGHEST $${k.high}."
         else -> "$${b.usual} IS THE MIDDLE OF ${k.count} PRICES FOR LEAVING $from, FROM ${if (k.days == 1) "1 DAY" else "${k.days} DAYS"} OF CHECKS. LOWEST $${k.low}, HIGHEST $${k.high}."
-    }, Green, 12.sp)
-    if (d.cap != null) T("DEAL AT $${d.cap} OR LESS, THE LIMIT YOU SET", Green, 12.sp)
-    else v.usual?.let { T("DEAL AT $${it * (100 - d.percent) / 100} OR LESS (${d.percent}% OFF $$it)", Green, 12.sp) }
+    }, Ink, 12.sp)
+    if (d.cap != null) T("DEAL AT $${d.cap} OR LESS, THE LIMIT YOU SET", Ink, 12.sp)
+    else v.usual?.let { T("DEAL AT $${it * (100 - d.percent) / 100} OR LESS (${d.percent}% OFF $$it)", Ink, 12.sp) }
     var own by rememberSaveable(d.code, d.plan.roundTrip) { mutableStateOf(d.own?.toString() ?: "") }
     Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
         T("OR USE MY OWN:", Dim, 12.sp, modifier = Modifier.weight(1f))
@@ -314,7 +371,7 @@ private fun LogTab(app: App, state: AppState) {
             Rule()
             Row(Modifier.fillMaxWidth().clickable(remember { MutableInteractionSource() }, null, l.link != null) { context.go(browse(l.link!!), app) }.padding(vertical = 14.dp)) {
                 T(stamp(l.at), Dim, 12.sp)
-                T(l.text.uppercase(), if (l.deal) Amber else Green, 12.sp, l.deal, Modifier.padding(start = 10.dp))
+                T(l.text.uppercase(), if (l.deal) Alert else Ink, 12.sp, l.deal, Modifier.padding(start = 10.dp))
             }
         }
     }
@@ -368,19 +425,20 @@ private fun ConfigTab(app: App, state: AppState) {
         Rule()
         var painting by rememberSaveable { mutableStateOf(false) }
         Key(if (painting) "CLOSE COLORS" else "COLORS", Modifier.fillMaxWidth()) { painting = !painting }
-        if (painting) ColorPicker(s) { t, l -> set { it.copy(text = t, lines = l) } }
+        if (painting) ColorPicker(s) { t, l, a -> set { it.copy(text = t, lines = l, alert = a) } }
 
-        // Only shown while something needs fixing.
+        Rule()
+        T("PHONE SETTINGS. TAP TO CHANGE.", Dim, 12.sp)
         var tick by remember { mutableIntStateOf(0) }
         LifecycleResumeEffect(Unit) { tick++; onPauseOrDispose {} }
         val alerts = remember(tick) { context.getSystemService(NotificationManager::class.java).areNotificationsEnabled() }
         val free = remember(tick) { context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName) }
-        if (!alerts) Key("NOTIFICATIONS ARE BLOCKED. FIX", Modifier.fillMaxWidth(), color = Red) {
+        Key("NOTIFICATIONS: ${if (alerts) "ON" else "OFF"}", Modifier.fillMaxWidth(), label = "Notifications") {
             context.go(Intent(SystemSettings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(SystemSettings.EXTRA_APP_PACKAGE, context.packageName), app)
         }
-        if (!free) Key("BATTERY SAVER MAY DELAY CHECKS. FIX", Modifier.fillMaxWidth()) {
-            context.go(Intent(SystemSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS), app)
-        }
+        if (!alerts) T("! DEALS CAN'T REACH YOU WHILE THIS IS OFF", Alert, 12.sp)
+        Key("BATTERY: ${if (free) "UNRESTRICTED" else "LIMITED"}", Modifier.fillMaxWidth(), label = "Battery") { context.batterySettings(app) }
+        if (!free) T("! CHECKS MAY RUN LATE. UNRESTRICTED IS BEST.", Alert, 12.sp)
         T("V${BuildConfig.VERSION_NAME} / FARES FROM SKIPLAGGED", Dim, 12.sp)
     }
 }
@@ -420,7 +478,7 @@ private fun DestinationRow(app: App, d: Destination, open: Boolean, several: Boo
                 Field(p.from, "FROM YYYY-MM-DD", Modifier.weight(1f), bad = bad) { v -> plan { it.copy(from = v.take(10)) } }
                 Field(p.to, "TO YYYY-MM-DD", Modifier.weight(1f), bad = bad) { v -> plan { it.copy(to = v.take(10)) } }
             }
-            if (bad) T("USE YYYY-MM-DD, WITH THE END AFTER THE START AND NOT IN THE PAST", Red, 12.sp)
+            if (bad) T("USE YYYY-MM-DD, WITH THE END AFTER THE START AND NOT IN THE PAST", Alert, 12.sp)
         }
         T("TRIP", Dim, 12.sp)
         Choice(listOf("ONE WAY" to false, "RETURN" to true), p.roundTrip) { r ->
@@ -439,7 +497,7 @@ private fun DestinationRow(app: App, d: Destination, open: Boolean, several: Boo
                 app.store.update { st -> st.copy(settings = st.settings.copy(destinations = st.settings.destinations.map { it.copy(plan = p) })) }
                 app.runner.message.value = "ALL AIRPORTS NOW USE THE ${d.code} TRIP SETTINGS"
             }
-            Key("REMOVE", Modifier.weight(1f), color = Red, label = "Remove ${d.code}") {
+            Key("REMOVE", Modifier.weight(1f), label = "Remove ${d.code}") {
                 app.store.update { st -> st.copy(settings = st.settings.copy(destinations = st.settings.destinations.filter { it.code != d.code })) }
             }
         }
@@ -447,18 +505,18 @@ private fun DestinationRow(app: App, d: Destination, open: Boolean, several: Boo
 }
 
 @Composable
-private fun ColorPicker(s: Settings, save: (Tint, Tint) -> Unit) {
+private fun ColorPicker(s: Settings, save: (Tint, Tint, Tint) -> Unit) {
     var part by rememberSaveable { mutableIntStateOf(0) }
-    var text by remember { mutableStateOf(s.text) }
-    var lines by remember { mutableStateOf(s.lines) }
-    val now = if (part == 2) lines else text
+    var tints by remember { mutableStateOf(listOf(s.text, s.lines, s.alert)) }
+    val now = tints[part]
     fun paint(t: Tint) {
-        if (part != 2) text = t
-        if (part != 1) lines = t
-        showColors(Settings(text = text, lines = lines))
+        tints = tints.mapIndexed { i, old -> if (i == part) t else old }
+        showColors(Settings(text = tints[0], lines = tints[1], alert = tints[2]))
     }
-    Choice(listOf("ALL" to 0, "TEXT" to 1, "LINES+KEYS" to 2), part) { part = it }
-    Choice(listOf("GREEN" to Tint(141, 64), "AMBER" to Tint(38, 70), "RED" to Tint(0, 100), "BLUE" to Tint(200, 64), "WHITE" to Tint(141, 0)), now) { paint(it); save(text, lines) }
-    Bar("Color", List(13) { Color.hsv(it * 30f % 360, 1f, 1f) }, now.hue / 359f, { paint(Tint((it * 359).roundToInt(), if (now.strength == 0) 100 else now.strength)) }) { save(text, lines) }
-    Bar("Strength", listOf(Color.White, Color.hsv(now.hue.toFloat(), 1f, 1f)), now.strength / 100f, { paint(now.copy(strength = (it * 100).roundToInt())) }) { save(text, lines) }
+    val done = { save(tints[0], tints[1], tints[2]) }
+    Choice(listOf("TEXT" to 0, "LINES" to 1, "ALERTS" to 2), part) { part = it }
+    T(listOf("ALL WORDS, ON BUTTONS TOO", "ALL BORDERS AND DIVIDERS", "DEALS, CHECKS IN PROGRESS AND WARNINGS")[part], if (part == 2) Alert else Dim, 12.sp)
+    Choice(listOf("GREEN" to Tint(), "AMBER" to AMBER, "RED" to Tint(0, 100), "BLUE" to Tint(200, 64), "WHITE" to Tint(141, 0)), now) { paint(it); done() }
+    Bar("Color", List(13) { Color.hsv(it * 30f % 360, 1f, 1f) }, now.hue / 359f, { paint(Tint((it * 359).roundToInt(), if (now.strength == 0) 100 else now.strength)) }, done)
+    Bar("Strength", listOf(Color.White, Color.hsv(now.hue.toFloat(), 1f, 1f)), now.strength / 100f, { paint(now.copy(strength = (it * 100).roundToInt())) }, done)
 }

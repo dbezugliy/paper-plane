@@ -15,7 +15,7 @@ import java.time.LocalDate
 
 /** Runs checks one at a time, slowly on purpose. */
 class Runner(private val app: App) {
-    data class Progress(val code: String, val index: Int, val total: Int)
+    data class Progress(val code: String, val index: Int, val total: Int, val waiting: List<String>)
 
     val progress = MutableStateFlow<Progress?>(null)
     /** One line under the header: why a check did not run, for example. */
@@ -60,7 +60,7 @@ class Runner(private val app: App) {
 
             var failures = 0
             due.forEachIndexed { i, d ->
-                progress.value = Progress(d.code, i + 1, due.size)
+                progress.value = Progress(d.code, i + 1, due.size, due.drop(i + 1).map { it.code })
                 try {
                     val key = d.historyKey(s.home)
                     val result = runInterruptible(Dispatchers.IO) {

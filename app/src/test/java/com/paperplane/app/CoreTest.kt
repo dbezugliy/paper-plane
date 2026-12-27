@@ -176,7 +176,7 @@ class CoreTest {
 
     @Test fun everythingSurvivesSaving() {
         val r = check(Fake({ if (it == day("2027-03-03")) 300 else 500 }))
-        val s = AppState(Settings(destinations = listOf(Destination("RIX", 45, 350, 500, 900, Plan(0, "2027-01-01", "2027-02-01", 5, 9, 0, false)), Destination("SEA")), text = Tint(200, 10), lines = Tint(0, 100)), mapOf("RIX" to r.board, "SEA" to Board("k", 0, error = "x")),
+        val s = AppState(Settings(destinations = listOf(Destination("RIX", 45, 350, 500, 900, Plan(0, "2027-01-01", "2027-02-01", 5, 9, 0, false)), Destination("SEA")), text = Tint(200, 10), lines = Tint(0, 100), alert = Tint(300, 50)), mapOf("RIX" to r.board, "SEA" to Board("k", 0, error = "x")),
             listOf(LogLine(5, "a", true, "https://skiplagged.com/"), LogLine(6, "b")), mapOf("RIX" to listOf(Alerted(1, "2027-03-03", 300))), 77)
         assertEquals(s, Json.read(Json.write(s)))
         assertEquals(r.history, History.read(r.history.write()))
@@ -279,9 +279,20 @@ class CoreTest {
         val plan = Plan(3, "", "", 5, 9, 0, false)
         assertEquals(listOf(Destination("ICN", 30, ownReturn = 1100, plan = plan), Destination("SEA", 30, plan = plan)), s.destinations)
         assertEquals(Tint(0, 90) to Tint(0, 90), s.text to s.lines)
+        assertEquals(AMBER, s.alert)
+        assertEquals(Tint(195, 64), Json.read("""{"settings":{"home":"ORD","text":{"hue":38,"strength":70},"destinations":[]},"boards":{},"log":[],"alerted":{},"pausedUntil":0}""").settings.alert)
         assertEquals(12, s.everyHours)
         // Its history file had one number per day, which is no longer used.
         assertEquals(History(), History.read("""{"calendar":{},"live":{"2026-12-26":800}}"""))
+    }
+
+    @Test fun sonarAlwaysFillsItsScreen() {
+        for (seed in 0..20) for (step in 0..Sonar.TURN * 4) {
+            val f = Sonar.frame(step, seed)
+            assertEquals(Sonar.ROWS, f.size)
+            assertTrue(f.all { row -> row.size == Sonar.COLS && row.all { it.char in ' '..'~' } })
+            assertTrue(f.any { row -> row.any { it.char == '#' } })
+        }
     }
 
     @Test fun oldHistoryIsForgotten() {
