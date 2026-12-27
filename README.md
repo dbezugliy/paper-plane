@@ -9,6 +9,12 @@ A personal Android app that watches flight prices from a home airport to a few d
 3. A fare far enough below that, or under your own price for the route, is confirmed with a live search before it counts.
 4. A route alerts once a week per travel month, unless the price drops another 5%.
 
+Your own usual price for a route, set under DETAILS, replaces the one from step 2. One way and return have separate ones.
+
+For a return with a range of nights, the quick prices and the usual price are for the middle of the range. The app then compares every stay in the range for the best departure dates.
+
+The Google button searches Google Flights for the same trip. A one-way hidden-city ticket is searched to its real last stop, because that is the ticket being sold. Round trips made of separate tickets may cost more there.
+
 With "hidden-city off" or a stop limit, the quick prices don't apply because they include every kind of flight. The app then searches a few of the cheapest dates live, and learns the usual price over 5 days of checks.
 
 ## Fare source

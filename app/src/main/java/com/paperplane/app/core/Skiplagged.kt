@@ -5,6 +5,7 @@ import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
+import java.net.URLDecoder
 import java.time.LocalDate
 import kotlin.math.roundToInt
 
@@ -12,8 +13,10 @@ import kotlin.math.roundToInt
 interface FareSource {
     /** Lowest recent price per departure day, for about 30 days either side of [around]. */
     fun calendar(from: String, to: String, around: LocalDate, nights: Int): Map<LocalDate, Int>
-    /** Live fares for one day, cheapest first. */
-    fun search(from: String, to: String, date: LocalDate, s: Settings): List<Fare>
+    /** Lowest recent price per return day, leaving on [leave], for returns around [nights] later. */
+    fun returns(from: String, to: String, leave: LocalDate, nights: Int): Map<LocalDate, Int>
+    /** Live fares for one departure day, cheapest first. [nights] is 0 for one way. */
+    fun search(from: String, to: String, date: LocalDate, nights: Int, s: Settings): List<Fare>
     /** Airport or city code for a typed name. */
     fun resolve(name: String): String
 }
@@ -29,21 +32,29 @@ class Skiplagged(private val post: (String) -> String = ::httpPost) : FareSource
     override fun calendar(from: String, to: String, around: LocalDate, nights: Int): Map<LocalDate, Int> {
         val args = JSONObject().put("origin", from).put("destination", to).put("departureDate", "$around")
         if (nights > 0) args.put("returnDate", "${around.plusDays(nights.toLong())}")
-        return parse { call("sk_flex_departure_calendar", args).getJSONObject("chart").getJSONArray("points").objects()
-            .associate { LocalDate.parse(it.getString("departure")) to it.dollars("usdPrice", "price") }
-            .filterValues { it > 0 } }
+        return points("sk_flex_departure_calendar", args, "departure")
     }
 
-    override fun search(from: String, to: String, date: LocalDate, s: Settings): List<Fare> {
+    override fun returns(from: String, to: String, leave: LocalDate, nights: Int): Map<LocalDate, Int> =
+        points("sk_flex_return_calendar", JSONObject().put("origin", from).put("destination", to)
+            .put("departureDate", "$leave").put("returnDate", "${leave.plusDays(nights.toLong())}"), "return")
+
+    private fun points(tool: String, args: JSONObject, day: String): Map<LocalDate, Int> = parse {
+        call(tool, args).getJSONObject("chart").getJSONArray("points").objects()
+            .associate { LocalDate.parse(it.getString(day)) to it.dollars("usdPrice", "price") }
+            .filterValues { it > 0 }
+    }
+
+    override fun search(from: String, to: String, date: LocalDate, nights: Int, s: Settings): List<Fare> {
         val args = JSONObject().put("origin", from).put("destination", to).put("departureDate", "$date")
             .put("sort", "price").put("limit", 5).put("includeHiddenCity", s.hiddenCity)
             .put("maxStops", listOf("none", "one", "many")[s.maxStops.coerceIn(0, 2)])
-        if (s.nights > 0) args.put("returnDate", "${date.plusDays(s.nights.toLong())}")
+        if (nights > 0) args.put("returnDate", "${date.plusDays(nights.toLong())}")
         return parse { call("sk_flights_search", args).getJSONArray("flights").objects().map(::fare) }
             .filter { it.price > 0 && it.stops <= (if (s.maxStops >= 2) 99 else s.maxStops) && (s.hiddenCity || !it.hiddenCity) }
             .sortedBy { it.price }
             // Some round trips leave the return flight open and only give the total.
-            .map { if (s.nights > 0 && it.returns == null) it.copy(returns = "${date.plusDays(s.nights.toLong())}") else it }
+            .map { if (nights > 0 && it.returns == null) it.copy(returns = "${date.plusDays(nights.toLong())}") else it }
     }
 
     override fun resolve(name: String): String =
@@ -52,6 +63,9 @@ class Skiplagged(private val post: (String) -> String = ::httpPost) : FareSource
     private fun fare(o: JSONObject): Fare {
         val back = o.optJSONObject("returnFlight")
         val tags = tags(o) + (back?.let(::tags) ?: emptyList())
+        val link = o.getString("deepLink").takeIf(::safeLink)
+        val (flights, end) = link?.let(::ticket) ?: (null to null)
+        val hidden = "hidden-city" in tags
         return Fare(
             price = o.getJSONObject("price").dollars("usdAmount", "amount"),
             airlines = o.getString("airlines"),
@@ -61,10 +75,12 @@ class Skiplagged(private val post: (String) -> String = ::httpPost) : FareSource
             arrives = o.getJSONObject("arrival").getString("dateTime").take(16),
             duration = o.getString("duration"),
             stops = o.optInt("layovers", 0),
-            hiddenCity = "hidden-city" in tags,
+            hiddenCity = hidden,
             separateTickets = "virtual-interline" in tags || o.optString("priceBasis") == "separate_tickets",
             returns = back?.getJSONObject("departure")?.getString("dateTime")?.take(16),
-            link = o.getString("deepLink").takeIf(::safeLink) ?: "https://skiplagged.com",
+            link = link ?: "https://skiplagged.com",
+            flights = flights,
+            ticketTo = end?.takeIf { hidden && it != o.getJSONObject("arrival").getString("airport") },
         )
     }
 
@@ -102,6 +118,25 @@ class Skiplagged(private val post: (String) -> String = ::httpPost) : FareSource
             if (!Regex("(?i)rate.?limit|too many|limit (was |is |has been )?reached|busy|try again in \\d+").containsMatchIn(message)) return null
             return Regex("(\\d+) ?s(ec|\\b)").find(message)?.groupValues?.get(1)?.toLongOrNull() ?: 3600
         }
+
+        /**
+         * The flight numbers in a fare's link, and the last airport on the ticket if the link says.
+         * One-way links carry every leg as JSON, round trips end in "#trip=DL2041~,F92408-F92146".
+         */
+        fun ticket(link: String): Pair<String?, String?> = try {
+            val u = URI(link)
+            val brief = u.rawFragment?.substringAfter("trip=", "").orEmpty()
+            if (brief.isNotEmpty()) {
+                URLDecoder.decode(brief, "UTF-8").split(',', '-').map { it.trimEnd('~') }.joinToString(", ", transform = ::flightNumber) to null
+            } else {
+                val trip = u.rawQuery.orEmpty().split('&').first { it.startsWith("trip=") }.removePrefix("trip=")
+                val legs = JSONObject(URLDecoder.decode(trip, "UTF-8").substringAfter('|')).getJSONArray("legs")
+                val all = List(legs.length()) { legs.getJSONArray(it) }
+                all.joinToString(", ") { flightNumber(it.getString(0)) } to all.last().getString(3)
+            }
+        } catch (e: Exception) { null to null }   // only a nicety, never worth losing the fare over
+
+        private fun flightNumber(s: String) = if (Regex("[A-Z0-9]{2}\\d+").matches(s)) "${s.take(2)} ${s.drop(2)}" else s
 
         fun safeLink(link: String): Boolean = try {
             val u = URI(link)

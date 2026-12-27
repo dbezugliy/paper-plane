@@ -100,12 +100,13 @@ class Runner(private val app: App) {
         val now = board.checkedAt
         val fare = board.fare
         val before = app.store.state.value.alerted[d.code].orEmpty().filter { now - it.at < 7 * 86_400_000L }
-        val news = board.deal && fare != null && Deals.isNews(fare, before, now)
+        val v = Deals.judge(s, d, board)
+        val news = v.deal && fare != null && Deals.isNews(fare, before, now)
         app.store.update { st ->
             if (st.settings.destinations.none { it.code == d.code }) return@update st   // removed while checking
             val line = when {
                 fare == null -> LogLine(now, "${d.code} ${board.error}")
-                board.deal -> LogLine(now, "DEAL ${s.home}>${d.code} $${fare.price} ${shortDate(fare.departs)}${off(fare.price, board.usual)}", true, fare.link)
+                v.deal -> LogLine(now, "DEAL ${s.home}>${d.code} $${fare.price} ${shortDate(fare.departs)}${off(fare.price, v.usual)}", true, fare.link)
                 else -> LogLine(now, "${s.home}>${d.code} $${fare.price} ${shortDate(fare.departs)}", false, fare.link)
             }
             st.copy(
@@ -113,7 +114,7 @@ class Runner(private val app: App) {
                 alerted = if (news) st.alerted + (d.code to before + Alerted(now, "${fare!!.date}", fare.price)) else st.alerted,
             ).logged(line)
         }
-        if (news && !(manual && app.visible)) app.notifyDeal(s.home, d.code, fare!!, board.usual)
+        if (news && !(manual && app.visible)) app.notifyDeal(s.home, d.code, fare!!, v.usual)
     }
 
     /** Keeps the last good fare on the board and says what went wrong. */

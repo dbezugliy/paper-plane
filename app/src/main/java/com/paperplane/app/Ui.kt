@@ -11,6 +11,8 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.LocalOverscrollConfiguration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
@@ -28,10 +30,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
@@ -52,12 +58,33 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.paperplane.app.core.*
 import kotlinx.coroutines.launch
 import java.time.LocalDate
+import kotlin.math.roundToInt
 
 private val Bg = Color(0xFF050805)
-private val Green = Color(0xFF5CFF8F)
-private val Dim = Color(0xFF3FA864)
-private val Line = Color(0xFF2C6B42)
-private val Amber = Color(0xFFFFB84D)
+
+/** Every shade comes from the one color picked in CONFIG, lightened where needed to stay readable on black. */
+private class Colors(hue: Int, strength: Int) {
+    private val h = hue.toFloat()
+    private val s = strength / 100f
+    val main = readable(Color.hsv(h, s, 1f), 0.40f)
+    val dim = readable(Color.hsv(h, s * 0.97f, 0.66f), 0.24f)
+    val line = readable(Color.hsv(h, s * 0.92f, 0.42f), 0.09f)
+    /** Deals must stand out, so they turn blue when the screen itself is orange or yellow. */
+    val deal = if (hue in 20..65 && strength > 25) Color(0xFF5CD6FF) else Color(0xFFFFB84D)
+
+    private fun readable(c: Color, least: Float): Color {
+        var mix = 0f
+        while (lerp(c, Color.White, mix).luminance() < least && mix < 1f) mix += 0.02f
+        return lerp(c, Color.White, mix)
+    }
+}
+private var colors by mutableStateOf(Colors(141, 64))
+fun showColors(s: Settings) { colors = Colors(s.hue, s.strength) }
+
+private val Green get() = colors.main
+private val Dim get() = colors.dim
+private val Line get() = colors.line
+private val Amber get() = colors.deal
 private val Red = Color(0xFFFF7A6B)
 
 // ---- Pieces ----
@@ -110,6 +137,32 @@ private fun Field(value: String, hint: String, modifier: Modifier = Modifier, nu
     )
 }
 
+/** A bar to tap or slide along. [onMove] follows the finger, [onDone] saves. */
+@Composable
+private fun Bar(label: String, shades: List<Color>, at: Float, onMove: (Float) -> Unit, onDone: () -> Unit) {
+    val move by rememberUpdatedState(onMove)
+    val done by rememberUpdatedState(onDone)
+    Box(Modifier.fillMaxWidth().height(48.dp).semantics { contentDescription = label }
+        .pointerInput(Unit) { detectTapGestures { move((it.x / size.width).coerceIn(0f, 1f)); done() } }
+        .pointerInput(Unit) { detectHorizontalDragGestures(onDragEnd = { done() }, onDragCancel = { done() }) { c, _ -> c.consume(); move((c.position.x / size.width).coerceIn(0f, 1f)) } }
+        .drawBehind {
+            drawRect(Brush.horizontalGradient(shades), Offset(0f, 8.dp.toPx()), size.copy(height = size.height - 16.dp.toPx()))
+            val x = (at * size.width).coerceIn(3.dp.toPx(), size.width - 3.dp.toPx())
+            drawRect(Bg, Offset(x - 3.dp.toPx(), 0f), size.copy(width = 6.dp.toPx()))
+            drawRect(Color.White, Offset(x - 1.dp.toPx(), 0f), size.copy(width = 2.dp.toPx()))
+        })
+}
+
+@Composable
+private fun Stepper(name: String, value: Int, modifier: Modifier, onChange: (Int) -> Unit) = Column(modifier, Arrangement.spacedBy(4.dp)) {
+    T(name, Dim, 12.sp)
+    Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+        Key("-", label = "$name: fewer", enabled = value > 1) { onChange(value - 1) }
+        T("$value", bold = true, size = 18.sp)
+        Key("+", label = "$name: more", enabled = value < 60) { onChange(value + 1) }
+    }
+}
+
 private fun Context.go(intent: Intent, app: App) = try { startActivity(intent) } catch (e: ActivityNotFoundException) { app.runner.message.value = "NO APP CAN OPEN THIS" }
 
 // ---- Screens ----
@@ -145,8 +198,8 @@ private fun BoardTab(app: App, state: AppState) {
             else Key("CHECK ALL", Modifier.fillMaxWidth(), enabled = s.destinations.isNotEmpty()) { CheckService.start(context, s.destinations.map { it.code }) }
         }
         item(key = "scope") {
-            val range = s.window(LocalDate.now())?.let { "${it.start} > ${it.endInclusive}" } ?: "DATES NOT VALID"
-            val trip = if (s.nights == 0) "ONE WAY" else "RETURN ${s.nights}N"
+            val range = s.window(LocalDate.now())?.let { "${shortDate("${it.start}")} > ${shortDate("${it.endInclusive}")}" } ?: "DATES NOT VALID"
+            val trip = if (!s.roundTrip) "ONE WAY" else "RETURN ${if (s.anyLength) "${s.nightsMin}-${s.nightsMax}" else "${s.nights}"} NIGHTS"
             T("$range\n$trip / ${listOf("NONSTOP", "MAX 1 STOP", "ANY STOPS")[s.maxStops]} / HIDDEN-CITY ${if (s.hiddenCity) "ON" else "OFF"}", Dim, 12.sp)
         }
         if (s.destinations.isEmpty()) item { T("NO DESTINATIONS. ADD ONE IN CONFIG.", Dim) }
@@ -161,8 +214,9 @@ private fun RouteCard(app: App, s: Settings, d: Destination, b: Board?, p: Runne
     val context = LocalContext.current
     var open by rememberSaveable(d.code) { mutableStateOf(false) }
     val f = b?.fare
-    val tone = if (b?.deal == true) Amber else Green
-    Column(Modifier.fillMaxWidth().dashed(if (b?.deal == true) Amber else Line).padding(12.dp), Arrangement.spacedBy(6.dp)) {
+    val v = Deals.judge(s, d, b)
+    val tone = if (v.deal) Amber else Green
+    Column(Modifier.fillMaxWidth().dashed(if (v.deal) Amber else Line).padding(12.dp), Arrangement.spacedBy(6.dp)) {
         Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 T("${s.home} > ${d.code}", tone, 18.sp, true, lines = 1)
@@ -171,28 +225,61 @@ private fun RouteCard(app: App, s: Settings, d: Destination, b: Board?, p: Runne
             T(f?.let { "$${it.price}" } ?: "----", tone, 26.sp, true)
         }
         if (f != null) {
-            T("${shortDate(f.departs)} ${clock(f.departs)}${f.returns?.let { "\nBACK ${shortDate(it)}" } ?: ""}", tone)
+            T("LEAVE ${moment(f.departs)}${f.returns?.let { "\nBACK  ${moment(it)}\n${f.nights} NIGHTS" } ?: ""}", tone, 13.sp)
             T(describe(f), Dim, 12.sp)
-            T(f.airlines.uppercase(), Dim, 12.sp)
+            T(f.airlines.uppercase() + (f.flights?.let { "\n$it" } ?: ""), Dim, 12.sp)
             T(when {
-                b.deal -> "*** DEAL ***  ${b.usual?.let { "USUAL $$it${off(f.price, it)}" } ?: "UNDER YOUR CAP"}"
-                b.usual != null -> "USUAL $${b.usual}${off(f.price, b.usual)}"
-                else -> "USUAL PRICE: STILL LEARNING"
-            }, tone, 13.sp, b.deal)
-            if (f.hiddenCity) T("GET OFF AT ${f.toAirport}. CARRY-ON ONLY.", Dim, 12.sp)
+                v.usual == null -> if (v.deal) "*** DEAL ***  UNDER YOUR $${d.cap}" else "USUAL PRICE: STILL LEARNING"
+                else -> "${if (v.deal) "*** DEAL ***  " else ""}${if (v.own) "MY USUAL" else "USUAL"} $${v.usual}${off(f.price, v.usual)}"
+            }, tone, 13.sp, v.deal)
+            if (f.hiddenCity) T("GET OFF AT ${f.toAirport}${f.ticketTo?.let { ", TICKET GOES ON TO $it" } ?: ""}. CARRY-ON ONLY.", Dim, 12.sp)
         }
         b?.error?.let { T("! ${it.uppercase()}", Red, 12.sp) }
         T(if (b == null || b.checkedAt == 0L) "NOT CHECKED WITH THESE SETTINGS" else "CHECKED ${stamp(b.checkedAt)}", Dim, 12.sp)
+        if (open) {
+            Rule()
+            UsualPrice(app, s, d, b, v)
+        }
         if (open && b != null && b.months.isNotEmpty()) {
             Rule()
-            T("CHEAPEST PER MONTH${if (s.filtered) ", ANY FLIGHT" else ""}", Dim, 12.sp)
+            T("CHEAPEST PER MONTH${if (s.roundTrip) ", ${s.nights} NIGHTS" else ""}${if (s.filtered) ", ANY FLIGHT" else ""}", Dim, 12.sp)
             val top = b.months.maxOf { it.second }
             b.months.forEach { (m, price) -> T("${monthName(m)}  ${"$$price".padEnd(6)} ${"#".repeat((price * 14 / top).coerceAtLeast(1))}", Green, 13.sp, lines = 1) }
         }
         Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(6.dp)) {
             Key(if (p?.code == d.code) "..." else "CHECK", Modifier.weight(1f), enabled = p == null, label = "Check ${d.code}") { CheckService.start(context, listOf(d.code)) }
-            if (b != null && b.months.isNotEmpty()) Key(if (open) "LESS" else "MONTHS", Modifier.weight(1f), label = "Months for ${d.code}") { open = !open }
-            if (f != null) Key("OPEN", Modifier.weight(1f), color = tone, label = "Open fare to ${d.code}") { context.go(browse(f.link), app) }
+            Key(if (open) "CLOSE" else "DETAILS", Modifier.weight(1f), label = "Details for ${d.code}") { open = !open }
+        }
+        if (f != null) {
+            Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(6.dp)) {
+                Key("SKIPLAGGED", Modifier.weight(1f), color = tone, label = "Open ${d.code} on Skiplagged") { context.go(browse(f.link), app) }
+                Key("GOOGLE", Modifier.weight(1f), color = tone, label = "Open ${d.code} on Google Flights") { context.go(browse(googleFlights(s.home, d.code, f)), app) }
+            }
+            if (f.ticketTo == null && (f.hiddenCity || f.separateTickets)) T("GOOGLE MAY NOT SHOW THIS PRICE: ${if (f.hiddenCity) "IT IS A HIDDEN-CITY FARE" else "IT COMBINES SEPARATE TICKETS"}", Dim, 12.sp)
+        }
+    }
+}
+
+/** Says where the usual price comes from, and lets the user put in their own. */
+@Composable
+private fun UsualPrice(app: App, s: Settings, d: Destination, b: Board?, v: Deals.Verdict) {
+    val trip = if (s.roundTrip) "${s.nights}-NIGHT RETURN" else "ONE WAY"
+    T("USUAL PRICE, $trip", Dim, 12.sp)
+    val k = b?.basis
+    val from = b?.fare?.date?.let { "${shortDate("${it.minusDays(Deals.SEASON)}").drop(4).substringBefore(",")} - ${shortDate("${it.plusDays(Deals.SEASON)}").drop(4).substringBefore(",")}" }
+    T(when {
+        k == null || b.usual == null -> if (s.filtered) "NOT KNOWN YET. IT NEEDS ${Deals.LIVE_DAYS_NEEDED} DAYS OF CHECKS WITH THESE FILTERS." else "NOT KNOWN YET. RUN A CHECK."
+        k.live -> "$${b.usual} IS THE MIDDLE OF THE BEST PRICES FROM ${k.days} DAYS OF CHECKS. LOWEST $${k.low}, HIGHEST $${k.high}."
+        else -> "$${b.usual} IS THE MIDDLE OF ${k.count} PRICES FOR LEAVING $from, FROM ${if (k.days == 1) "1 DAY" else "${k.days} DAYS"} OF CHECKS. LOWEST $${k.low}, HIGHEST $${k.high}."
+    }, Green, 12.sp)
+    v.usual?.let { T("DEAL AT $${it * (100 - s.margin) / 100} OR LESS (${s.margin}% OFF $$it)${d.cap?.let { c -> ", OR UNDER $$c" } ?: ""}", Green, 12.sp) }
+    var own by rememberSaveable(d.code, s.roundTrip) { mutableStateOf(d.own(s)?.toString() ?: "") }
+    Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
+        T("OR USE MY OWN:", Dim, 12.sp, modifier = Modifier.weight(1f))
+        Field(own, "$ AUTO", Modifier.width(110.dp), number = true) { t ->
+            own = t.filter(Char::isDigit).take(5)
+            val n = own.toIntOrNull()?.takeIf { it > 0 }
+            app.store.update { st -> st.copy(settings = st.settings.copy(destinations = st.settings.destinations.map { if (it.code == d.code) it.withOwn(s, n) else it })) }
         }
     }
 }
@@ -288,10 +375,15 @@ private fun ConfigTab(app: App, state: AppState) {
 
         Rule()
         T("TRIP", Dim, 12.sp)
-        Choice(listOf("ONE WAY" to false, "RETURN" to true), s.nights > 0) { r -> set { it.copy(nights = if (!r) 0 else if (it.nights > 0) it.nights else 14) } }
-        if (s.nights > 0) {
-            T("NIGHTS AWAY", Dim, 12.sp)
-            Choice(listOf(3, 7, 10, 14, 21, 30).map { "$it" to it }, s.nights) { n -> set { it.copy(nights = n) } }
+        Choice(listOf("ONE WAY" to false, "RETURN" to true), s.roundTrip) { r ->
+            set { if (!r) it.copy(nightsMin = 0, nightsMax = 0) else if (it.roundTrip) it else it.copy(nightsMin = 5, nightsMax = 9) }
+        }
+        if (s.roundTrip) {
+            Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(20.dp)) {
+                Stepper("NIGHTS, AT LEAST", s.nightsMin, Modifier.weight(1f)) { n -> set { it.copy(nightsMin = n, nightsMax = maxOf(n, it.nightsMax)) } }
+                Stepper("NIGHTS, AT MOST", s.nightsMax, Modifier.weight(1f)) { n -> set { it.copy(nightsMax = n, nightsMin = minOf(n, it.nightsMin)) } }
+            }
+            T(if (s.anyLength) "FINDS THE CHEAPEST STAY FROM ${s.nightsMin} TO ${s.nightsMax} NIGHTS" else "EXACTLY ${s.nights} NIGHTS", Dim, 12.sp)
         }
         T("STOPS", Dim, 12.sp)
         Choice(listOf("NONSTOP" to 0, "MAX 1" to 1, "ANY" to 2), s.maxStops) { n -> set { it.copy(maxStops = n) } }
@@ -301,8 +393,22 @@ private fun ConfigTab(app: App, state: AppState) {
         Rule()
         T("DEAL = THIS FAR BELOW THE USUAL PRICE", Dim, 12.sp)
         Choice(listOf(20, 30, 40, 50).map { "$it%" to it }, s.margin) { n -> set { it.copy(margin = n) } }
+        T("USUAL = THE MIDDLE PRICE THIS APP HAS SEEN FOR THAT ROUTE AND TIME OF YEAR. TAP DETAILS ON A ROUTE TO SEE IT OR SET YOUR OWN.", Dim, 12.sp)
         T("AUTOMATIC CHECK", Dim, 12.sp)
         Choice(listOf("OFF" to 0, "DAILY" to 24, "2X/DAY" to 12), s.everyHours) { n -> set { it.copy(everyHours = n) } }
+
+        Rule()
+        T("SCREEN COLOR", Dim, 12.sp)
+        var hue by remember { mutableIntStateOf(s.hue) }
+        var strength by remember { mutableIntStateOf(s.strength) }
+        fun paint(h: Int, p: Int, save: Boolean) {
+            hue = h; strength = p
+            showColors(Settings(hue = h, strength = p))
+            if (save) set { it.copy(hue = h, strength = p) }
+        }
+        Choice(listOf("GREEN" to (141 to 64), "AMBER" to (38 to 70), "BLUE" to (200 to 64), "WHITE" to (141 to 0)), hue to strength) { (h, p) -> paint(h, p, true) }
+        Bar("Color", List(13) { Color.hsv(it * 30f % 360, 0.7f, 0.9f) }, hue / 359f, { paint((it * 359).roundToInt(), if (strength == 0) 64 else strength, false) }) { paint(hue, strength, true) }
+        Bar("Strength", listOf(Color.White, Color.hsv(hue.toFloat(), 1f, 1f)), strength / 100f, { paint(hue, (it * 100).roundToInt(), false) }) { paint(hue, strength, true) }
 
         Rule()
         var tick by remember { mutableIntStateOf(0) }

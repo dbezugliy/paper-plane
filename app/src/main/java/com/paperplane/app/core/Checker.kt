@@ -43,7 +43,7 @@ data class History(
 
 object Deals {
     /** Days either side of a travel date that count as the same season. */
-    private const val SEASON = 15L
+    const val SEASON = 15L
     const val LIVE_DAYS_NEEDED = 5
 
     /** Dates to ask the calendar about, so that its 60-day views cover the window. */
@@ -55,9 +55,22 @@ object Deals {
      * or in today's prices until there are any. Comparing within a season keeps a cheap February from
      * looking like a deal just because July is expensive.
      */
-    fun usual(date: LocalDate, today: Map<LocalDate, Int>, earlier: Collection<Map<LocalDate, Int>>): Int? {
+    fun usual(date: LocalDate, today: Map<LocalDate, Int>, earlier: Collection<Map<LocalDate, Int>>): Pair<Int, Basis>? {
         fun near(m: Map<LocalDate, Int>) = m.filterKeys { Math.abs(ChronoUnit.DAYS.between(date, it)) <= SEASON }.values
-        return median(earlier.flatMap(::near).ifEmpty { near(today).toList() })
+        val past = earlier.map(::near).filter { it.isNotEmpty() }
+        return middle(past.flatten().ifEmpty { near(today).toList() }, maxOf(past.size, 1), false)
+    }
+
+    fun middle(prices: List<Int>, days: Int, live: Boolean): Pair<Int, Basis>? =
+        median(prices)?.let { it to Basis(prices.min(), prices.max(), prices.size, days, live) }
+
+    data class Verdict(val usual: Int?, val own: Boolean, val deal: Boolean)
+
+    /** Judges the fare on the board by the settings as they are now. */
+    fun judge(s: Settings, d: Destination, b: Board?): Verdict {
+        val own = d.own(s)
+        val usual = own ?: b?.usual
+        return Verdict(usual, own != null, b?.fare != null && isDeal(b.fare.price, usual, s.margin, d.cap))
     }
 
     fun median(v: List<Int>): Int? = if (v.isEmpty()) null else v.sorted().let { (it[(it.size - 1) / 2] + it[it.size / 2]) / 2 }
@@ -118,27 +131,46 @@ class Checker(private val source: FareSource, private val sleep: (Long) -> Unit 
         if (prices.isEmpty()) return RouteResult(Board(s.boardKey(dest.code), now, error = "No fares found for these dates"), history)
 
         val earlier = history.calendar.filterKeys { it < today }.values
-        val usual = prices.mapValues { Deals.usual(it.key, prices, earlier) }
+        val typical = prices.mapValues { Deals.usual(it.key, prices, earlier) }
+        val own = dest.own(s)
+        val usual = typical.mapValues { own ?: it.value?.first }
         val earlierLive = history.live.filterKeys { it < today }.values.toList()
 
-        val fares = datesToSearch(s, dest, prices, usual).mapNotNull { date ->
-            ask { source.search(s.home, dest.code, date, s) }.firstOrNull()
+        val fares = trips(s, dest, prices, usual).mapNotNull { t ->
+            ask { source.search(s.home, dest.code, t.leave, t.nights, s) }.firstOrNull()
         }
         // The calendar ignores filters, so its prices are too low to compare with. Once there are
         // enough filtered prices, those say what is usual instead.
-        val usualLive = if (s.filtered && earlierLive.size >= Deals.LIVE_DAYS_NEEDED) Deals.median(earlierLive) else null
-        fun usualFor(f: Fare) = usualLive ?: usual[f.date]
-        fun deal(f: Fare) = Deals.isDeal(f.price, usualFor(f), s.margin, dest.cap)
+        val typicalLive = if (s.filtered && earlierLive.size >= Deals.LIVE_DAYS_NEEDED) Deals.middle(earlierLive, earlierLive.size, true) else null
+        fun typicalFor(f: Fare) = typicalLive ?: typical[f.date]
+        fun deal(f: Fare) = Deals.isDeal(f.price, own ?: typicalFor(f)?.first, s.margin, dest.cap)
 
         val best = fares.filter(::deal).minByOrNull { it.price } ?: fares.minByOrNull { it.price }
+        // While filtered prices are still being learned, only a fare that beats even the unfiltered ones has a usual price.
+        val shown = best?.let { f -> typicalFor(f)?.takeIf { !s.filtered || typicalLive != null || Deals.isDeal(f.price, it.first, s.margin, null) } }
         val months = prices.entries.groupBy({ "${it.key}".take(7) }, { it.value }).map { it.key to it.value.min() }
-        val board = Board(
-            s.boardKey(dest.code), now, best,
-            usual = best?.let { if (s.filtered) usualLive else usual[it.date] },
-            deal = best != null && deal(best), months = months,
-            error = if (best == null) "No flights match your filters" else null,
-        )
+        val board = Board(s.boardKey(dest.code), now, best, shown?.first, shown?.second, months, if (best == null) "No flights match your filters" else null)
         return RouteResult(board, history.plus(today, prices, if (s.filtered) fares.minOfOrNull { it.price } else null))
+    }
+
+    private data class Trip(val leave: LocalDate, val nights: Int, val price: Int)
+
+    /** What to search live. With a range of nights, first finds the cheapest day to come back from the best departures. */
+    private fun trips(s: Settings, dest: Destination, prices: Map<LocalDate, Int>, usual: Map<LocalDate, Int?>): List<Trip> {
+        val days = datesToSearch(s, dest, prices, usual)
+        if (!s.anyLength) return days.map { Trip(it, s.nights, prices.getValue(it)) }
+        val found = days.map { leave ->
+            ask { source.returns(s.home, dest.code, leave, s.nights) }
+                .map { (back, price) -> Trip(leave, ChronoUnit.DAYS.between(leave, back).toInt(), price) }
+                .filter { it.nights in s.nightsMin..s.nightsMax }
+                .minWithOrNull(compareBy({ it.price }, { Math.abs(it.nights - s.nights) }))
+                ?: Trip(leave, s.nights, prices.getValue(leave))
+        }
+        if (s.filtered) return found
+        val cheapest = found.minBy { it.price }
+        val drop = found.filter { Deals.isDeal(it.price, usual[it.leave], s.margin, dest.cap) }
+            .minByOrNull { it.price.toDouble() / (usual[it.leave] ?: Int.MAX_VALUE) }
+        return listOfNotNull(cheapest, drop).distinct()
     }
 
     private fun datesToSearch(s: Settings, dest: Destination, prices: Map<LocalDate, Int>, usual: Map<LocalDate, Int?>): List<LocalDate> {
@@ -148,9 +180,11 @@ class Checker(private val source: FareSource, private val sleep: (Long) -> Unit 
         prices.filter { (d, p) -> Deals.isDeal(p, usual[d], s.margin, dest.cap) }.keys
             .minByOrNull { prices.getValue(it).toDouble() / (usual[it] ?: Int.MAX_VALUE) }
             ?.let { if (it !in picked) picked += it }
-        // With filters on, the cheapest dates may only be cheap for flights you don't want. Look at a few more.
-        if (s.filtered) for (d in byPrice) {
-            if (picked.size >= 4) break
+        // With filters on, the cheapest dates may only be cheap for flights you don't want, and with a range
+        // of nights another departure may have a cheaper way back. Look at a few more.
+        val most = if (s.filtered) 4 else if (s.anyLength) 2 else 0   // 2 keeps a 6-month check within one minute of requests
+        for (d in byPrice) {
+            if (picked.size >= most) break
             if (picked.none { Math.abs(ChronoUnit.DAYS.between(it, d)) < 7 }) picked += d
         }
         return picked

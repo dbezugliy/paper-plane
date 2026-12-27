@@ -45,8 +45,10 @@ class App : Application() {
     fun notifyDeal(home: String, code: String, fare: Fare, usual: Int?) {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val link = PendingIntent.getActivity(this, code.hashCode(), browse(fare.link), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val google = PendingIntent.getActivity(this, "$code-google".hashCode(), browse(googleFlights(home, code, fare)), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val lines = listOfNotNull(
             usual?.takeIf { it > fare.price }?.let { "Usually about $$it" },
+            fare.returns?.let { "Back ${shortDate(it)}" },
             describe(fare), fare.airlines,
         )
         val n = NotificationCompat.Builder(this, CHANNEL_DEALS)
@@ -56,7 +58,8 @@ class App : Application() {
             .setContentText(lines.first())
             .setStyle(NotificationCompat.BigTextStyle().bigText(lines.joinToString("\n")))
             .setContentIntent(open).setAutoCancel(true)
-            .addAction(0, "Open fare", link)
+            .addAction(0, "Skiplagged", link)
+            .addAction(0, "Google Flights", google)
             .build()
         val manager = getSystemService(NotificationManager::class.java)
         if (manager.areNotificationsEnabled()) manager.notify(code, 1, n)
