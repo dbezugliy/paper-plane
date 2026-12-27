@@ -49,13 +49,12 @@ class Runner(private val app: App) {
             val now = System.currentTimeMillis()
             val paused = app.store.state.value.pausedUntil
             if (paused > now) { if (manual) message.value = "SKIPLAGGED ASKED US TO WAIT UNTIL ${stamp(paused)}"; return false }
-            if (s.window(LocalDate.now()) == null) { if (manual) message.value = "TRAVEL DATES ARE NOT VALID. FIX THEM IN CONFIG."; return true }
 
             // An automatic check that was cut short picks up where it stopped. A manual one skips fresh results.
             val fresh = if (manual) MANUAL_COOLDOWN else s.everyHours * 3_600_000L / 2
             val due = s.destinations.filter { it.code in codes }.filter { d ->
                 val b = app.store.state.value.boards[d.code]
-                b == null || b.key != s.boardKey(d.code) || b.error != null || now - b.checkedAt !in 0 until fresh
+                b == null || b.key != d.boardKey(s.home) || b.error != null || now - b.checkedAt !in 0 until fresh
             }
             if (due.isEmpty()) { if (manual) message.value = "ALREADY CHECKED IN THE LAST 5 MIN"; return true }
 
@@ -63,9 +62,9 @@ class Runner(private val app: App) {
             due.forEachIndexed { i, d ->
                 progress.value = Progress(d.code, i + 1, due.size)
                 try {
-                    val key = s.historyKey(d.code)
+                    val key = d.historyKey(s.home)
                     val result = runInterruptible(Dispatchers.IO) {
-                        Checker(source, pause = pace::next).check(s, d, app.store.history(key), LocalDate.now(), System.currentTimeMillis())
+                        Checker(source, pause = pace::next).check(s.home, d, app.store.history(key), LocalDate.now(), System.currentTimeMillis())
                             .also { app.store.saveHistory(key, it.history) }
                     }
                     record(s, d, result.board, manual)
@@ -100,7 +99,7 @@ class Runner(private val app: App) {
         val now = board.checkedAt
         val fare = board.fare
         val before = app.store.state.value.alerted[d.code].orEmpty().filter { now - it.at < 7 * 86_400_000L }
-        val v = Deals.judge(s, d, board)
+        val v = Deals.judge(d, board)
         val news = v.deal && fare != null && Deals.isNews(fare, before, now)
         app.store.update { st ->
             if (st.settings.destinations.none { it.code == d.code }) return@update st   // removed while checking
@@ -119,7 +118,7 @@ class Runner(private val app: App) {
 
     /** Keeps the last good fare on the board and says what went wrong. */
     private fun failed(s: Settings, d: Destination, why: String) = app.store.update { st ->
-        val key = s.boardKey(d.code)
+        val key = d.boardKey(s.home)
         val old = st.boards[d.code]?.takeIf { it.key == key } ?: Board(key, 0)
         st.copy(boards = st.boards + (d.code to old.copy(error = why))).logged(LogLine(System.currentTimeMillis(), "${d.code} $why"))
     }

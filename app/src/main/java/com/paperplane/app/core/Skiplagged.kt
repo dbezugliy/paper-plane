@@ -16,7 +16,7 @@ interface FareSource {
     /** Lowest recent price per return day, leaving on [leave], for returns around [nights] later. */
     fun returns(from: String, to: String, leave: LocalDate, nights: Int): Map<LocalDate, Int>
     /** Live fares for one departure day, cheapest first. [nights] is 0 for one way. */
-    fun search(from: String, to: String, date: LocalDate, nights: Int, s: Settings): List<Fare>
+    fun search(from: String, to: String, date: LocalDate, nights: Int, plan: Plan): List<Fare>
     /** Airport or city code for a typed name. */
     fun resolve(name: String): String
 }
@@ -45,13 +45,13 @@ class Skiplagged(private val post: (String) -> String = ::httpPost) : FareSource
             .filterValues { it > 0 }
     }
 
-    override fun search(from: String, to: String, date: LocalDate, nights: Int, s: Settings): List<Fare> {
+    override fun search(from: String, to: String, date: LocalDate, nights: Int, plan: Plan): List<Fare> {
         val args = JSONObject().put("origin", from).put("destination", to).put("departureDate", "$date")
-            .put("sort", "price").put("limit", 5).put("includeHiddenCity", s.hiddenCity)
-            .put("maxStops", listOf("none", "one", "many")[s.maxStops.coerceIn(0, 2)])
+            .put("sort", "price").put("limit", 5).put("includeHiddenCity", plan.hiddenCity)
+            .put("maxStops", listOf("none", "one", "many")[plan.maxStops.coerceIn(0, 2)])
         if (nights > 0) args.put("returnDate", "${date.plusDays(nights.toLong())}")
         return parse { call("sk_flights_search", args).getJSONArray("flights").objects().map(::fare) }
-            .filter { it.price > 0 && it.stops <= (if (s.maxStops >= 2) 99 else s.maxStops) && (s.hiddenCity || !it.hiddenCity) }
+            .filter { it.price > 0 && it.stops <= (if (plan.maxStops >= 2) 99 else plan.maxStops) && (plan.hiddenCity || !it.hiddenCity) }
             .sortedBy { it.price }
             // Some round trips leave the return flight open and only give the total.
             .map { if (nights > 0 && it.returns == null) it.copy(returns = "${date.plusDays(nights.toLong())}") else it }

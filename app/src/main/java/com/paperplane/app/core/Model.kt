@@ -5,18 +5,8 @@ import org.json.JSONObject
 import java.time.LocalDate
 import java.time.temporal.ChronoUnit
 
-/**
- * A place to watch. Prices are in US dollars. [cap] always counts as a deal. [ownOneWay] and [ownReturn]
- * replace the usual price the app works out; they are separate because a return costs about twice as much.
- */
-data class Destination(val code: String, val cap: Int? = null, val ownOneWay: Int? = null, val ownReturn: Int? = null) {
-    fun own(s: Settings): Int? = if (s.roundTrip) ownReturn else ownOneWay
-    fun withOwn(s: Settings, price: Int?) = if (s.roundTrip) copy(ownReturn = price) else copy(ownOneWay = price)
-}
-
-data class Settings(
-    val home: String = "ORD",
-    val destinations: List<Destination> = listOf("RIX", "ICN", "TYO", "SEA").map { Destination(it) },
+/** What kind of trip to look for. Every destination has its own. */
+data class Plan(
     /** Look this many months ahead, or between [from] and [to] when 0. */
     val months: Int = 6,
     val from: String = "",
@@ -27,27 +17,13 @@ data class Settings(
     /** Most stops: 0, 1 or 2 (any). */
     val maxStops: Int = 2,
     val hiddenCity: Boolean = true,
-    /** Percent below the usual price that counts as a deal. */
-    val margin: Int = 30,
-    /** Hours between automatic checks, 0 for never. */
-    val everyHours: Int = 24,
-    /** Screen color: a hue of 0 to 359, and a strength of 0 (white) to 100. */
-    val hue: Int = 141,
-    val strength: Int = 64,
 ) {
     val roundTrip get() = nightsMax > 0
     /** The middle of the range. Usual prices are tracked for this length. */
     val nights get() = (nightsMin + nightsMax) / 2
     val anyLength get() = nightsMax > nightsMin
-
     /** The calendar of quick prices cannot apply these, so they need live searches. */
     val filtered get() = maxStops < 2 || !hiddenCity
-
-    /** Prices are only comparable within one of these. */
-    fun historyKey(dest: String) = "$home-$dest-n$nights-s$maxStops-h${if (hiddenCity) 1 else 0}"
-
-    /** Results shown on the board belong to one of these. */
-    fun boardKey(dest: String) = "${historyKey(dest)}-$months-$from-$to" + if (anyLength) "-r$nightsMin-$nightsMax" else ""
 
     /** The travel dates to search, or null when the typed dates make no sense. */
     fun window(today: LocalDate): ClosedRange<LocalDate>? {
@@ -61,6 +37,42 @@ data class Settings(
         return if (start <= end) start..end else null
     }
 }
+
+/**
+ * A place to watch. Prices are in US dollars. A fare is a deal at [cap] or less if that is set, otherwise
+ * at [percent] below the usual price. [ownOneWay] and [ownReturn] replace the usual price the app works out;
+ * they are separate because a return costs about twice as much.
+ */
+data class Destination(
+    val code: String,
+    val percent: Int = 30,
+    val cap: Int? = null,
+    val ownOneWay: Int? = null,
+    val ownReturn: Int? = null,
+    val plan: Plan = Plan(),
+) {
+    val own: Int? get() = if (plan.roundTrip) ownReturn else ownOneWay
+    fun withOwn(price: Int?) = if (plan.roundTrip) copy(ownReturn = price) else copy(ownOneWay = price)
+
+    /** Prices are only comparable within one of these. */
+    fun historyKey(home: String) = "$home-$code-n${plan.nights}-s${plan.maxStops}-h${if (plan.hiddenCity) 1 else 0}"
+
+    /** Results shown on the board belong to one of these. */
+    fun boardKey(home: String) = "${historyKey(home)}-${plan.months}-${plan.from}-${plan.to}" +
+        if (plan.anyLength) "-r${plan.nightsMin}-${plan.nightsMax}" else ""
+}
+
+/** A hue of 0 to 359, and a strength of 0 (white) to 100. */
+data class Tint(val hue: Int = 141, val strength: Int = 64)
+
+data class Settings(
+    val home: String = "ORD",
+    val destinations: List<Destination> = listOf("RIX", "ICN", "TYO", "SEA").map { Destination(it) },
+    /** Hours between automatic checks, 0 for never. */
+    val everyHours: Int = 24,
+    val text: Tint = Tint(),
+    val lines: Tint = Tint(),
+)
 
 fun parseDate(s: String): LocalDate? = try { LocalDate.parse(s.trim()) } catch (e: Exception) { null }
 
@@ -121,10 +133,11 @@ object Json {
     fun write(s: AppState): String = JSONObject().apply {
         put("settings", JSONObject().apply {
             val c = s.settings
-            put("home", c.home); put("months", c.months); put("from", c.from); put("to", c.to); put("nightsMin", c.nightsMin); put("nightsMax", c.nightsMax)
-            put("hue", c.hue); put("strength", c.strength)
-            put("maxStops", c.maxStops); put("hiddenCity", c.hiddenCity); put("margin", c.margin); put("everyHours", c.everyHours)
-            put("destinations", JSONArray(c.destinations.map { d -> JSONObject().put("code", d.code).putOpt("cap", d.cap).putOpt("ownOneWay", d.ownOneWay).putOpt("ownReturn", d.ownReturn) }))
+            put("home", c.home); put("everyHours", c.everyHours); put("text", tint(c.text)); put("lines", tint(c.lines))
+            put("destinations", JSONArray(c.destinations.map { d ->
+                plan(d.plan).put("code", d.code).put("percent", d.percent)
+                    .putOpt("cap", d.cap).putOpt("ownOneWay", d.ownOneWay).putOpt("ownReturn", d.ownReturn)
+            }))
         })
         put("boards", JSONObject().apply { s.boards.forEach { (k, v) -> put(k, board(v)) } })
         put("log", JSONArray(s.log.map { JSONObject().put("at", it.at).put("text", it.text).put("deal", it.deal).putOpt("link", it.link) }))
@@ -137,19 +150,17 @@ object Json {
     fun read(text: String): AppState {
         val o = JSONObject(text)
         val c = o.getJSONObject("settings")
-        val d = Settings()
+        // Up to version 1.1.0 there was one plan and one color for everything.
+        val shared = plan(c, Plan())
+        val color = Tint(c.optInt("hue", 141), c.optInt("strength", 64))
         return AppState(
             settings = Settings(
-                home = c.optString("home", d.home),
-                destinations = c.getJSONArray("destinations").objects().map { Destination(it.getString("code"), it.int("cap"), it.int("ownOneWay"), it.int("ownReturn")) },
-                months = c.optInt("months", d.months), from = c.optString("from"), to = c.optString("to"),
-                
-                // Version 1.0.0 had one fixed number of nights.
-                nightsMin = c.optInt("nightsMin", c.optInt("nights", 0)), nightsMax = c.optInt("nightsMax", c.optInt("nights", 0)),
-                hue = c.optInt("hue", d.hue), strength = c.optInt("strength", d.strength),
-                maxStops = c.optInt("maxStops", d.maxStops),
-                hiddenCity = c.optBoolean("hiddenCity", d.hiddenCity), margin = c.optInt("margin", d.margin),
-                everyHours = c.optInt("everyHours", d.everyHours),
+                home = c.optString("home", "ORD"),
+                destinations = c.getJSONArray("destinations").objects().map {
+                    Destination(it.getString("code"), it.optInt("percent", 30), it.int("cap"), it.int("ownOneWay"), it.int("ownReturn"), plan(it, shared))
+                },
+                everyHours = c.optInt("everyHours", 24),
+                text = c.optJSONObject("text")?.let(::tint) ?: color, lines = c.optJSONObject("lines")?.let(::tint) ?: color,
             ),
             boards = o.optJSONObject("boards").entries { getJSONObject(it).let(::board) },
             log = o.optJSONArray("log").objects().map { LogLine(it.getLong("at"), it.getString("text"), it.optBoolean("deal"), it.str("link")) },
@@ -159,6 +170,19 @@ object Json {
             pausedUntil = o.optLong("pausedUntil"),
         )
     }
+
+    private fun tint(t: Tint) = JSONObject().put("hue", t.hue).put("strength", t.strength)
+    private fun tint(o: JSONObject) = Tint(o.getInt("hue"), o.getInt("strength"))
+
+    private fun plan(p: Plan) = JSONObject().put("months", p.months).put("from", p.from).put("to", p.to)
+        .put("nightsMin", p.nightsMin).put("nightsMax", p.nightsMax).put("maxStops", p.maxStops).put("hiddenCity", p.hiddenCity)
+
+    private fun plan(o: JSONObject, d: Plan) = Plan(
+        o.optInt("months", d.months), o.optString("from", d.from), o.optString("to", d.to),
+        // Version 1.0.0 had one fixed number of nights.
+        o.optInt("nightsMin", o.optInt("nights", d.nightsMin)), o.optInt("nightsMax", o.optInt("nights", d.nightsMax)),
+        o.optInt("maxStops", d.maxStops), o.optBoolean("hiddenCity", d.hiddenCity),
+    )
 
     private fun board(b: Board) = JSONObject().put("key", b.key).put("checkedAt", b.checkedAt).putOpt("usual", b.usual)
         .putOpt("error", b.error)

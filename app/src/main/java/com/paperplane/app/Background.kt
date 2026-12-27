@@ -41,7 +41,8 @@ class AutoCheckJob : JobService() {
             if (period == 0L) return jobs.cancel(ID)
             if (jobs.getPendingJob(ID)?.intervalMillis == period) return
             jobs.schedule(JobInfo.Builder(ID, ComponentName(app, AutoCheckJob::class.java))
-                .setPeriodic(period)
+                // Only in the second half of each period, so changing the setting never sets off a check by itself.
+                .setPeriodic(period, period / 2)
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
                 .setBackoffCriteria(30 * 60_000L, JobInfo.BACKOFF_POLICY_LINEAR)
                 .setPersisted(true).build())
