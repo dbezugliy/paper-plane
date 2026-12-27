@@ -1,0 +1,3 @@
+event: message
+data: {"result":{"content":[{"type":"text","text":"# IATA resolution\n\n- Original input: Riga\n- Resolved airport code: `RIX`"}],"structuredContent":{"iataCode":"RIX"}},"jsonrpc":"2.0","id":1}
+

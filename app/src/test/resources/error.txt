@@ -1,0 +1,3 @@
+event: message
+data: {"result":{"content":[{"type":"text","text":"The destination was not recognized. Try a city name or a valid airport or city IATA code; ask the user if unsure."}],"isError":true},"jsonrpc":"2.0","id":1}
+
