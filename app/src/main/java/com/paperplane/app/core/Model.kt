@@ -17,6 +17,9 @@ data class Plan(
     /** Most stops: 0, 1 or 2 (any). */
     val maxStops: Int = 2,
     val hiddenCity: Boolean = true,
+    /** Which one-way flights to watch, each by itself. A return is always one trip there and back. */
+    val there: Boolean = true,
+    val back: Boolean = false,
 ) {
     val roundTrip get() = nightsMax > 0
     /** The middle of the range. Usual prices are tracked for this length. */
@@ -40,8 +43,8 @@ data class Plan(
 
 /**
  * A place to watch. Prices are in US dollars. A fare is a deal at [cap] or less if that is set, otherwise
- * at [percent] below the usual price. [ownOneWay] and [ownReturn] replace the usual price the app works out;
- * they are separate because a return costs about twice as much.
+ * at [percent] below the usual price. [ownOneWay], [ownBack] (one way home) and [ownReturn] replace the usual
+ * price the app works out; they are separate because each kind of trip has its own price.
  */
 data class Destination(
     val code: String,
@@ -49,16 +52,32 @@ data class Destination(
     val cap: Int? = null,
     val ownOneWay: Int? = null,
     val ownReturn: Int? = null,
+    val ownBack: Int? = null,
     val plan: Plan = Plan(),
 ) {
-    val own: Int? get() = if (plan.roundTrip) ownReturn else ownOneWay
-    fun withOwn(price: Int?) = if (plan.roundTrip) copy(ownReturn = price) else copy(ownOneWay = price)
+    /** What to check for this place: one trip, or a one-way flight in either or both directions. */
+    fun routes(home: String): List<Route> =
+        if (plan.roundTrip || !plan.back) listOf(Route(home, this))
+        else listOfNotNull(Route(home, this).takeIf { plan.there }, Route(home, this, homeward = true))
+}
+
+/** One thing to check, with its own box on the board. [homeward] is a one-way flight back to [home]. */
+data class Route(val home: String, val dest: Destination, val homeward: Boolean = false) {
+    val plan get() = dest.plan
+    val from get() = if (homeward) dest.code else home
+    val to get() = if (homeward) home else dest.code
+    /** Results, alerts and waiting checks are stored under this. */
+    val id get() = if (homeward) "${dest.code}-HOME" else dest.code
+
+    val own: Int? get() = if (plan.roundTrip) dest.ownReturn else if (homeward) dest.ownBack else dest.ownOneWay
+    fun withOwn(price: Int?): Destination =
+        if (plan.roundTrip) dest.copy(ownReturn = price) else if (homeward) dest.copy(ownBack = price) else dest.copy(ownOneWay = price)
 
     /** Prices are only comparable within one of these. */
-    fun historyKey(home: String) = "$home-$code-n${plan.nights}-s${plan.maxStops}-h${if (plan.hiddenCity) 1 else 0}"
+    val historyKey get() = "$from-$to-n${plan.nights}-s${plan.maxStops}-h${if (plan.hiddenCity) 1 else 0}"
 
     /** Results shown on the board belong to one of these. */
-    fun boardKey(home: String) = "${historyKey(home)}-${plan.months}-${plan.from}-${plan.to}" +
+    val boardKey get() = "$historyKey-${plan.months}-${plan.from}-${plan.to}" +
         if (plan.anyLength) "-r${plan.nightsMin}-${plan.nightsMax}" else ""
 }
 
@@ -76,7 +95,9 @@ data class Settings(
     val lines: Tint = Tint(),
     /** Deals, running checks and warnings. */
     val alert: Tint = AMBER,
-)
+) {
+    val routes: List<Route> get() = destinations.flatMap { it.routes(home) }
+}
 
 fun parseDate(s: String): LocalDate? = try { LocalDate.parse(s.trim()) } catch (e: Exception) { null }
 
@@ -109,7 +130,7 @@ data class Basis(val low: Int, val high: Int, val count: Int, val days: Int, val
 /** A price from the calendar that no live search has confirmed. */
 data class Quick(val price: Int, val date: LocalDate, val nights: Int)
 
-/** What the board shows for one destination. */
+/** What the board shows for one route. */
 data class Board(
     val key: String,
     val checkedAt: Long,
@@ -159,7 +180,7 @@ object Json {
             put("home", c.home); put("everyHours", c.everyHours); put("text", tint(c.text)); put("lines", tint(c.lines)); put("alert", tint(c.alert))
             put("destinations", JSONArray(c.destinations.map { d ->
                 plan(d.plan).put("code", d.code).put("percent", d.percent)
-                    .putOpt("cap", d.cap).putOpt("ownOneWay", d.ownOneWay).putOpt("ownReturn", d.ownReturn)
+                    .putOpt("cap", d.cap).putOpt("ownOneWay", d.ownOneWay).putOpt("ownReturn", d.ownReturn).putOpt("ownBack", d.ownBack)
             }))
         })
         put("boards", JSONObject().apply { s.boards.forEach { (k, v) -> put(k, board(v)) } })
@@ -183,7 +204,7 @@ object Json {
             settings = Settings(
                 home = c.optString("home", "ORD"),
                 destinations = c.getJSONArray("destinations").objects().map {
-                    Destination(it.getString("code"), it.optInt("percent", 30), it.int("cap"), it.int("ownOneWay"), it.int("ownReturn"), plan(it, shared))
+                    Destination(it.getString("code"), it.optInt("percent", 30), it.int("cap"), it.int("ownOneWay"), it.int("ownReturn"), it.int("ownBack"), plan(it, shared))
                 },
                 everyHours = c.optInt("everyHours", 24),
                 text = text, lines = c.optJSONObject("lines")?.let(::tint) ?: color, alert = c.optJSONObject("alert")?.let(::tint) ?: alert,
@@ -204,12 +225,14 @@ object Json {
 
     private fun plan(p: Plan) = JSONObject().put("months", p.months).put("from", p.from).put("to", p.to)
         .put("nightsMin", p.nightsMin).put("nightsMax", p.nightsMax).put("maxStops", p.maxStops).put("hiddenCity", p.hiddenCity)
+        .put("there", p.there).put("back", p.back)
 
     private fun plan(o: JSONObject, d: Plan) = Plan(
         o.optInt("months", d.months), o.optString("from", d.from), o.optString("to", d.to),
         // Version 1.0.0 had one fixed number of nights.
         o.optInt("nightsMin", o.optInt("nights", d.nightsMin)), o.optInt("nightsMax", o.optInt("nights", d.nightsMax)),
         o.optInt("maxStops", d.maxStops), o.optBoolean("hiddenCity", d.hiddenCity),
+        o.optBoolean("there", d.there), o.optBoolean("back", d.back),
     )
 
     private fun board(b: Board) = JSONObject().put("key", b.key).put("checkedAt", b.checkedAt).putOpt("usual", b.usual)

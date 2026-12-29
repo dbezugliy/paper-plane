@@ -169,6 +169,11 @@ private fun <V> Choice(options: List<Pair<String, V>>, value: V, onPick: (V) -> 
         options.forEach { (name, v) -> Key(name, Modifier.weight(1f), on = v == value) { onPick(v) } }
     }
 
+/** Can be on or off by itself, unlike the keys of a [Choice]. */
+@Composable
+private fun Check(text: String, on: Boolean, modifier: Modifier, label: String, onChange: (Boolean) -> Unit) =
+    Key("[${if (on) "X" else " "}] $text", modifier, on, label = label) { onChange(!on) }
+
 @Composable
 private fun Field(value: String, hint: String, modifier: Modifier = Modifier, number: Boolean = false, bad: Boolean = false, before: String = "", after: String = "", label: String = hint, onDone: () -> Unit = {}, onChange: (String) -> Unit) {
     val keyboard = LocalSoftwareKeyboardController.current
@@ -215,10 +220,10 @@ private fun App.change(code: String, how: (Destination) -> Destination) = store.
     st.copy(settings = st.settings.copy(destinations = st.settings.destinations.map { if (it.code == code) how(it) else it }))
 }
 
-/** One line such as "6 MONTHS / RETURN 5-9 NIGHTS / NONSTOP". */
-private fun summary(p: Plan): String = listOfNotNull(
+/** The trip settings in one line, such as "6 MONTHS / RETURN 5-9 NIGHTS / NONSTOP". */
+private fun summary(p: Plan, direction: String = "ONE WAY"): String = listOfNotNull(
     if (p.months == 0) p.window(LocalDate.now())?.let { "${it.start} TO ${it.endInclusive}" } ?: "DATES NOT VALID" else if (p.months == 12) "1 YEAR" else if (p.months == 1) "1 MONTH" else "${p.months} MONTHS",
-    if (!p.roundTrip) "ONE WAY" else "RETURN ${if (p.anyLength) "${p.nightsMin}-${p.nightsMax}" else "${p.nights}"} NIGHTS",
+    if (!p.roundTrip) direction else "RETURN ${if (p.anyLength) "${p.nightsMin}-${p.nightsMax}" else "${p.nights}"} NIGHTS",
     listOf("NONSTOP", "MAX 1 STOP", "ANY STOPS")[p.maxStops],
     "NO HIDDEN-CITY".takeIf { !p.hiddenCity },
 ).joinToString(" / ")
@@ -276,35 +281,37 @@ private fun BoardTab(app: App, state: AppState) {
         item(key = "all") {
             // Several routes can take minutes, and the one being checked may be off the screen.
             if (p != null && p.total > 1) Key("STOP ALL", Modifier.fillMaxWidth()) { app.runner.stop() }
-            else Key("CHECK ALL", Modifier.fillMaxWidth(), enabled = p == null && s.destinations.isNotEmpty()) { CheckService.start(context, s.destinations.map { it.code }) }
+            else Key("CHECK ALL", Modifier.fillMaxWidth(), enabled = p == null && s.destinations.isNotEmpty()) { CheckService.start(context, s.routes.map { it.id }) }
         }
         if (s.destinations.isEmpty()) item { T("NO DESTINATIONS. ADD ONE IN CONFIG.", Dim) }
-        items(s.destinations, key = { it.code }) { d ->
-            RouteCard(app, s.home, d, state.boards[d.code]?.takeIf { it.key == d.boardKey(s.home) }, p, state.pausedUntil.takeIf { d.code in state.resume })
+        items(s.routes, key = { it.id }) { r ->
+            RouteCard(app, r, state.boards[r.id]?.takeIf { it.key == r.boardKey }, p, state.pausedUntil.takeIf { r.id in state.resume })
         }
     }
 }
 
 @Composable
-private fun RouteCard(app: App, home: String, d: Destination, b: Board?, p: Runner.Progress?, resumesAt: Long?) {
+private fun RouteCard(app: App, r: Route, b: Board?, p: Runner.Progress?, resumesAt: Long?) {
     val context = LocalContext.current
-    var open by rememberSaveable(d.code) { mutableStateOf(false) }
+    val d = r.dest
+    val name = "${r.from} to ${r.to}"
+    var open by rememberSaveable(r.id) { mutableStateOf(false) }
     val f = b?.fare
     val q = b?.quick
-    val v = Deals.judge(d, b)
+    val v = Deals.judge(r, b)
     val tone = if (v.deal) Alert else Ink
     Column(Modifier.fillMaxWidth().dashed(if (v.deal) Alert else Line).padding(12.dp), Arrangement.spacedBy(6.dp)) {
         Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                T("$home > ${d.code}", tone, 18.sp, true, lines = 1)
-                if (place(d.code).isNotEmpty()) T(place(d.code), Dim, 12.sp, lines = 1)
+                T("${r.from} > ${r.to}", tone, 18.sp, true, lines = 1)
+                if (place(d.code).isNotEmpty()) T((if (r.homeward) "HOME FROM " else "") + place(d.code), Dim, 12.sp, lines = 1)
             }
             T(f?.let { "$${it.price}" } ?: q?.let { "~$${it.price}" } ?: "----", tone, 26.sp, true)
         }
         T(summary(d.plan), Dim, 12.sp)
-        if (p?.code == d.code) {
+        if (p?.id == r.id) {
             Rule()
-            SonarScreen(d.code)
+            SonarScreen(name)
             T("SCANNING${if (p.total > 1) " ${p.index}/${p.total}" else ""}", Alert, 13.sp, true, Modifier.align(Alignment.CenterHorizontally))
             Rule()
             Key("STOP", Modifier.fillMaxWidth(), alert = true, label = "Stop checking") { app.runner.stop() }
@@ -331,7 +338,7 @@ private fun RouteCard(app: App, home: String, d: Destination, b: Board?, p: Runn
         T(if (b == null || b.checkedAt == 0L) "NOT CHECKED WITH THESE SETTINGS" else "CHECKED ${stamp(b.checkedAt)}", Dim, 12.sp)
         if (open) {
             Rule()
-            UsualPrice(app, d, b, v)
+            UsualPrice(app, r, b, v)
         }
         if (open && b != null && b.months.isNotEmpty()) {
             Rule()
@@ -340,14 +347,14 @@ private fun RouteCard(app: App, home: String, d: Destination, b: Board?, p: Runn
             b.months.forEach { (m, price) -> T("${monthName(m)}  ${"$$price".padEnd(6)} ${"#".repeat((price * 14 / top).coerceAtLeast(1))}", Ink, 13.sp, lines = 1) }
         }
         Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(6.dp)) {
-            if (resumesAt != null && p == null) Key("CANCEL", Modifier.weight(1f), label = "Cancel ${d.code}") { app.runner.forget(d.code) }
-            else Key(if (p != null && d.code in p.waiting) "WAITING" else "CHECK", Modifier.weight(1f), enabled = p == null, label = "Check ${d.code}") { CheckService.start(context, listOf(d.code)) }
-            Key(if (open) "CLOSE" else "DETAILS", Modifier.weight(1f), label = "Details for ${d.code}") { open = !open }
+            if (resumesAt != null && p == null) Key("CANCEL", Modifier.weight(1f), label = "Cancel $name") { app.runner.forget(r.id) }
+            else Key(if (p != null && r.id in p.waiting) "WAITING" else "CHECK", Modifier.weight(1f), enabled = p == null, label = "Check $name") { CheckService.start(context, listOf(r.id)) }
+            Key(if (open) "CLOSE" else "DETAILS", Modifier.weight(1f), label = "Details for $name") { open = !open }
         }
         if (f != null) {
             Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(6.dp)) {
-                Key("SKIPLAGGED", Modifier.weight(1f), label = "Open ${d.code} on Skiplagged") { context.go(browse(f.link), app) }
-                Key("GOOGLE", Modifier.weight(1f), label = "Open ${d.code} on Google Flights") { context.go(browse(googleFlights(home, d.code, f)), app) }
+                Key("SKIPLAGGED", Modifier.weight(1f), label = "Open $name on Skiplagged") { context.go(browse(f.link), app) }
+                Key("GOOGLE", Modifier.weight(1f), label = "Open $name on Google Flights") { context.go(browse(googleFlights(r.from, r.to, f)), app) }
             }
             if (f.ticketTo == null && (f.hiddenCity || f.separateTickets)) T("GOOGLE MAY NOT SHOW THIS PRICE: ${if (f.hiddenCity) "IT IS A HIDDEN-CITY FARE" else "IT COMBINES SEPARATE TICKETS"}", Dim, 12.sp)
         }
@@ -364,8 +371,9 @@ private fun Countdown(at: Long) {
 
 /** Says where the usual price comes from, and lets the user put in their own. */
 @Composable
-private fun UsualPrice(app: App, d: Destination, b: Board?, v: Deals.Verdict) {
-    val trip = if (d.plan.roundTrip) "${d.plan.nights}-NIGHT RETURN" else "ONE WAY"
+private fun UsualPrice(app: App, r: Route, b: Board?, v: Deals.Verdict) {
+    val d = r.dest
+    val trip = if (d.plan.roundTrip) "${d.plan.nights}-NIGHT RETURN" else "ONE WAY ${r.from} > ${r.to}"
     T("USUAL PRICE, $trip", Dim, 12.sp)
     val k = b?.basis
     val from = b?.fare?.date?.let { "${shortDate("${it.minusDays(Deals.SEASON)}").drop(4).substringBefore(",")} - ${shortDate("${it.plusDays(Deals.SEASON)}").drop(4).substringBefore(",")}" }
@@ -376,13 +384,13 @@ private fun UsualPrice(app: App, d: Destination, b: Board?, v: Deals.Verdict) {
     }, Ink, 12.sp)
     if (d.cap != null) T("DEAL AT $${d.cap} OR LESS, THE LIMIT YOU SET", Ink, 12.sp)
     else v.usual?.let { T("DEAL AT $${it * (100 - d.percent) / 100} OR LESS (${d.percent}% OFF $$it)", Ink, 12.sp) }
-    var own by rememberSaveable(d.code, d.plan.roundTrip) { mutableStateOf(d.own?.toString() ?: "") }
+    var own by rememberSaveable(r.id, d.plan.roundTrip) { mutableStateOf(r.own?.toString() ?: "") }
     Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
         T("OR USE MY OWN:", Dim, 12.sp, modifier = Modifier.weight(1f))
         Field(own, "$ AUTO", Modifier.width(110.dp), number = true) { t ->
             own = t.filter(Char::isDigit).take(5)
             val n = own.toIntOrNull()?.takeIf { it > 0 }
-            app.change(d.code) { it.withOwn(n) }
+            app.change(d.code) { r.copy(dest = it).withOwn(n) }
         }
     }
 }
@@ -429,7 +437,7 @@ private fun ConfigTab(app: App, state: AppState) {
         Rule()
         T("ALERT ME AT % BELOW THE USUAL PRICE, OR AT A $ LIMIT INSTEAD", Dim, 12.sp)
         var editing by rememberSaveable { mutableStateOf<String?>(null) }
-        s.destinations.forEach { d -> key(d.code) { DestinationRow(app, d, editing == d.code, s.destinations.size > 1) { editing = if (editing == d.code) null else d.code } } }
+        s.destinations.forEach { d -> key(d.code) { DestinationRow(app, s.home, d, editing == d.code, s.destinations.size > 1) { editing = if (editing == d.code) null else d.code } } }
         var add by rememberSaveable { mutableStateOf("") }
         val addIt = {
             find(add) { c ->
@@ -470,9 +478,9 @@ private fun ConfigTab(app: App, state: AppState) {
 
 /** One airport: its alert on the row itself, its trip settings behind EDIT. */
 @Composable
-private fun DestinationRow(app: App, d: Destination, open: Boolean, several: Boolean, onEdit: () -> Unit) {
+private fun DestinationRow(app: App, home: String, d: Destination, open: Boolean, several: Boolean, onEdit: () -> Unit) {
     val p = d.plan
-    fun plan(how: (Plan) -> Plan) = app.change(d.code) { it.copy(plan = how(it.plan)) }
+    fun plan(how: (Plan) -> Plan) { app.runner.message.value = null; app.change(d.code) { it.copy(plan = how(it.plan)) } }
     var percent by rememberSaveable { mutableStateOf("${d.percent}") }
     var cap by rememberSaveable { mutableStateOf(d.cap?.toString() ?: "") }
     Column(Modifier.fillMaxWidth().then(if (open) Modifier.dashed(Edge) else Modifier.dashed()).padding(10.dp), Arrangement.spacedBy(8.dp)) {
@@ -489,7 +497,7 @@ private fun DestinationRow(app: App, d: Destination, open: Boolean, several: Boo
             }
             Key(if (open) "CLOSE" else "EDIT", label = "Edit ${d.code}", onClick = onEdit)
         }
-        T(summary(p), Dim, 11.sp)
+        T(summary(p, if (!p.back) "ONE WAY THERE" else if (!p.there) "ONE WAY HOME" else "ONE WAY THERE + ONE WAY HOME"), Dim, 11.sp)
         if (!open) return@Column
 
         Rule()
@@ -509,6 +517,12 @@ private fun DestinationRow(app: App, d: Destination, open: Boolean, several: Boo
         Choice(listOf("ONE WAY" to false, "RETURN" to true), p.roundTrip) { r ->
             plan { if (!r) it.copy(nightsMin = 0, nightsMax = 0) else if (it.roundTrip) it else it.copy(nightsMin = 5, nightsMax = 9) }
         }
+        if (!p.roundTrip) Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(6.dp)) {
+            // At least one stays on: an airport with nothing to check would just vanish from the board.
+            Check("$home > ${d.code}", p.there, Modifier.weight(1f), "One way to ${d.code}") { on -> if (p.back) plan { it.copy(there = on) } else app.runner.message.value = "PICK THE OTHER DIRECTION FIRST" }
+            Check("${d.code} > $home", p.back, Modifier.weight(1f), "One way home from ${d.code}") { on -> if (p.there) plan { it.copy(back = on) } else app.runner.message.value = "PICK THE OTHER DIRECTION FIRST" }
+        }
+        if (p.there && p.back && !p.roundTrip) T("TWO SEPARATE SEARCHES. THE % OR $ ALERT APPLIES TO EACH FLIGHT.", Dim, 12.sp)
         if (p.roundTrip) Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(20.dp)) {
             Stepper("NIGHTS, AT LEAST", p.nightsMin, Modifier.weight(1f)) { n -> plan { it.copy(nightsMin = n, nightsMax = maxOf(n, it.nightsMax)) } }
             Stepper("NIGHTS, AT MOST", p.nightsMax, Modifier.weight(1f)) { n -> plan { it.copy(nightsMax = n, nightsMin = minOf(n, it.nightsMin)) } }

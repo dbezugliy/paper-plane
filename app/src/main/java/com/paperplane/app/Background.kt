@@ -24,7 +24,7 @@ class AutoCheckJob : JobService() {
             val ok = try {
                 val st = app.store.state.value
                 if (params.jobId == RESUME) st.resume.isEmpty() || app.runner.run(st.resume, manual = false)
-                else app.runner.run(st.settings.destinations.map { it.code }, manual = false, routine = true)
+                else app.runner.run(st.settings.routes.map { it.id }, manual = false, routine = true)
             } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { Log.e("AutoCheckJob", "Check failed", e); true }
             jobFinished(params, !ok)
         }
@@ -71,11 +71,11 @@ class CheckService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val n = NotificationCompat.Builder(this, CHANNEL_WORK).setSmallIcon(R.drawable.ic_notify).setContentTitle("Checking fares").build()
         ServiceCompat.startForeground(this, 99, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        val codes = intent?.getStringArrayExtra(CODES)?.toList()
-        if (codes == null) { stopSelf(startId); return START_NOT_STICKY }
+        val ids = intent?.getStringArrayExtra(IDS)?.toList()
+        if (ids == null) { stopSelf(startId); return START_NOT_STICKY }
         if (work?.isActive == true) return START_NOT_STICKY
         work = app.scope.launch {
-            try { app.runner.run(codes, manual = true) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
+            try { app.runner.run(ids, manual = true) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
                 Log.e("CheckService", "Check failed", e)
                 app.runner.message.value = "CHECK FAILED: ${e.message}"
             } finally { stopSelf() }
@@ -86,9 +86,9 @@ class CheckService : Service() {
     override fun onDestroy() { work?.cancel() }
 
     companion object {
-        private const val CODES = "codes"
-        fun start(context: Context, codes: List<String>) {
-            context.startForegroundService(Intent(context, CheckService::class.java).putExtra(CODES, codes.toTypedArray()))
+        private const val IDS = "ids"
+        fun start(context: Context, ids: List<String>) {
+            context.startForegroundService(Intent(context, CheckService::class.java).putExtra(IDS, ids.toTypedArray()))
         }
     }
 }

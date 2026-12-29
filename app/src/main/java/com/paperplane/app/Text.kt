@@ -26,10 +26,10 @@ fun moment(iso: String): String = shortDate(iso) + if (iso.length > 10) " ${cloc
  * A Google Flights search for the same trip. A one-way hidden-city ticket is only sold to its real last stop,
  * so that is what has to be searched for to see the same price.
  */
-fun googleFlights(home: String, code: String, f: Fare): String {
-    val to = f.ticketTo ?: code
+fun googleFlights(from: String, to: String, f: Fare): String {
+    val end = f.ticketTo ?: to
     val back = f.returns?.let { " through ${it.take(10)}" } ?: " one way"
-    return "https://www.google.com/travel/flights?curr=USD&hl=en&q=" + java.net.URLEncoder.encode("Flights from $home to $to on ${f.departs.take(10)}$back", "UTF-8").replace("+", "%20")
+    return "https://www.google.com/travel/flights?curr=USD&hl=en&q=" + java.net.URLEncoder.encode("Flights from $from to $end on ${f.departs.take(10)}$back", "UTF-8").replace("+", "%20")
 }
 
 fun stopsText(n: Int) = when (n) { 0 -> "NONSTOP"; 1 -> "1 STOP"; else -> "$n STOPS" }

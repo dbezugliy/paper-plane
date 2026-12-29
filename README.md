@@ -9,7 +9,9 @@ A personal Android app that watches flight prices from a home airport to a few d
 3. A fare is a deal at 30% below usual, or whatever percentage you set for that airport. A dollar limit replaces the percentage. Deals are confirmed with a live search before they count.
 4. A route alerts once a week per travel month, unless the price drops another 5%.
 
-Your own usual price for a route, set under DETAILS, replaces the one from step 2. One way and return have separate ones.
+Your own usual price for a route, set under DETAILS, replaces the one from step 2. One way there, one way home and return have separate ones.
+
+One-way flights can be watched there, home or both. Each direction is a check of its own, with its own box, usual price and alerts.
 
 For a return with a range of nights, the quick prices and the usual price are for the middle of the range. The app then compares every stay in the range for the best departure dates.
 

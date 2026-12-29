@@ -66,9 +66,9 @@ object Deals {
     data class Verdict(val usual: Int?, val own: Boolean, val deal: Boolean)
 
     /** Judges the fare on the board by the settings as they are now. */
-    fun judge(d: Destination, b: Board?): Verdict {
-        val usual = d.own ?: b?.usual
-        return Verdict(usual, d.own != null, b?.fare != null && isDeal(b.fare.price, usual, d))
+    fun judge(r: Route, b: Board?): Verdict {
+        val usual = r.own ?: b?.usual
+        return Verdict(usual, r.own != null, b?.fare != null && isDeal(b.fare.price, usual, r.dest))
     }
 
     fun median(v: List<Int>): Int? = if (v.isEmpty()) null else v.sorted().let { (it[(it.size - 1) / 2] + it[it.size / 2]) / 2 }
@@ -128,21 +128,22 @@ class Checker(private val source: FareSource, private val sleep: (Long) -> Unit 
         return null
     }
 
-    fun check(home: String, dest: Destination, history: History, today: LocalDate, now: Long): RouteResult {
-        val plan = dest.plan
-        val key = dest.boardKey(home)
+    fun check(route: Route, history: History, today: LocalDate, now: Long): RouteResult {
+        val dest = route.dest
+        val plan = route.plan
+        val key = route.boardKey
         val window = plan.window(today) ?: throw SourceException("Travel dates are not valid. Fix them in CONFIG.")
         val prices = sortedMapOf<LocalDate, Int>()
         for (c in Deals.centers(window)) {
-            prices += ask { source.calendar(home, dest.code, c, plan.nights) }.orEmpty().filterKeys { it in window }
+            prices += ask { source.calendar(route.from, route.to, c, plan.nights) }.orEmpty().filterKeys { it in window }
         }
         if (prices.isEmpty()) stopped?.let { throw it }
         if (prices.isEmpty()) return RouteResult(Board(key, now, error = "No fares found for these dates"), history)
 
         val earlier = history.calendar.filterKeys { it < today }.values
         val typical = prices.mapValues { Deals.usual(it.key, prices, earlier) }
-        fun search(t: Trip) = ask { source.search(home, dest.code, t.leave, t.nights, plan) }?.firstOrNull()
-        val trips = trips(home, dest, prices, typical.mapValues { dest.own ?: it.value?.first })
+        fun search(t: Trip) = ask { source.search(route.from, route.to, t.leave, t.nights, plan) }?.firstOrNull()
+        val trips = trips(route, prices, typical.mapValues { route.own ?: it.value?.first })
         val fares = trips.mapNotNull(::search).toMutableList()
 
         // The calendar ignores filters, so its prices are too low to compare with. Instead, look up matching
@@ -159,7 +160,7 @@ class Checker(private val source: FareSource, private val sleep: (Long) -> Unit 
             if (known.size >= Deals.SAMPLES_NEEDED) typicalLive = Deals.middle(known, all.values.count { it.isNotEmpty() }, true)
         }
         fun typicalFor(f: Fare) = if (plan.filtered) typicalLive else typical[f.date]
-        fun deal(f: Fare) = Deals.isDeal(f.price, dest.own ?: typicalFor(f)?.first, dest)
+        fun deal(f: Fare) = Deals.isDeal(f.price, route.own ?: typicalFor(f)?.first, dest)
 
         val best = fares.filter(::deal).minByOrNull { it.price } ?: fares.minByOrNull { it.price }
         val quick = if (best == null && stopped != null) trips.minBy { it.price }.let { Quick(it.price, it.leave, it.nights) } else null
@@ -178,12 +179,13 @@ class Checker(private val source: FareSource, private val sleep: (Long) -> Unit 
     private data class Trip(val leave: LocalDate, val nights: Int, val price: Int)
 
     /** What to search live. With a range of nights, first finds the cheapest day to come back from the best departures. */
-    private fun trips(home: String, dest: Destination, prices: Map<LocalDate, Int>, usual: Map<LocalDate, Int?>): List<Trip> {
-        val plan = dest.plan
+    private fun trips(route: Route, prices: Map<LocalDate, Int>, usual: Map<LocalDate, Int?>): List<Trip> {
+        val dest = route.dest
+        val plan = route.plan
         val days = datesToSearch(dest, prices, usual)
         if (!plan.anyLength) return days.map { Trip(it, plan.nights, prices.getValue(it)) }
         val found = days.mapNotNull { leave ->
-            ask { source.returns(home, dest.code, leave, plan.nights) }
+            ask { source.returns(route.from, route.to, leave, plan.nights) }
                 ?.map { (back, price) -> Trip(leave, ChronoUnit.DAYS.between(leave, back).toInt(), price) }
                 ?.filter { it.nights in plan.nightsMin..plan.nightsMax }
                 ?.let { stays -> stays.minWithOrNull(compareBy({ it.price }, { Math.abs(it.nights - plan.nights) })) ?: Trip(leave, plan.nights, prices.getValue(leave)) }

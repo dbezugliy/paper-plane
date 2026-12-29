@@ -96,9 +96,9 @@ class CoreTest {
         }
         override fun resolve(name: String) = name
     }
-    private fun RouteResult.deal(d: Destination = Destination("RIX")) = Deals.judge(d, board).deal
+    private fun RouteResult.deal(d: Destination = Destination("RIX")) = Deals.judge(Route("ORD", d), board).deal
     private fun check(f: Fake, p: Plan = Plan(), d: Destination = Destination("RIX", plan = p), h: History = History(), on: LocalDate = today) =
-        Checker(f) {}.check("ORD", d, h, on, 0)
+        Checker(f) {}.check(Route("ORD", d), h, on, 0)
 
     @Test fun ordinaryPricesAreNotDeals() {
         val f = Fake({ 500 })
@@ -176,7 +176,7 @@ class CoreTest {
 
     @Test fun everythingSurvivesSaving() {
         val r = check(Fake({ if (it == day("2027-03-03")) 300 else 500 }))
-        val s = AppState(Settings(destinations = listOf(Destination("RIX", 45, 350, 500, 900, Plan(0, "2027-01-01", "2027-02-01", 5, 9, 0, false)), Destination("SEA")), text = Tint(200, 10), lines = Tint(0, 100), alert = Tint(300, 50)), mapOf("RIX" to r.board, "SEA" to Board("k", 0, error = "x")),
+        val s = AppState(Settings(destinations = listOf(Destination("RIX", 45, 350, 500, 900, 450, Plan(0, "2027-01-01", "2027-02-01", 5, 9, 0, false, false, true)), Destination("SEA")), text = Tint(200, 10), lines = Tint(0, 100), alert = Tint(300, 50)), mapOf("RIX" to r.board, "SEA" to Board("k", 0, error = "x")),
             listOf(LogLine(5, "a", true, "https://skiplagged.com/"), LogLine(6, "b")), mapOf("RIX" to listOf(Alerted(1, "2027-03-03", 300))), 77, listOf("SEA"), 2)
         assertEquals(s, Json.read(Json.write(s)))
         assertEquals(r.history, History.read(r.history.write()))
@@ -191,7 +191,7 @@ class CoreTest {
             }
         }
         val slept = mutableListOf<Long>()
-        fun run(f: FareSource) = Checker(f) { slept += it }.check("ORD", Destination("RIX"), History(), today, 0)
+        fun run(f: FareSource) = Checker(f) { slept += it }.check(Route("ORD", Destination("RIX")), History(), today, 0)
         assertNotNull(run(flaky(2, 3)).board.fare)
         assertEquals(listOf(4_000L, 6_000L), slept)
         assertNotNull(run(flaky(6, 3)).stopped)
@@ -211,7 +211,7 @@ class CoreTest {
 
     @Test fun aCheckCutShortKeepsWhatItFound() {
         val d = Destination("SEA", plan = Plan(nightsMin = 3, nightsMax = 6, maxStops = 0))
-        fun run(allowed: Int) = Checker(Limited(Fake({ 200 }, { 300 }), allowed)) {}.check("ORD", d, History(), today, 9)
+        fun run(allowed: Int) = Checker(Limited(Fake({ 200 }, { 300 }), allowed)) {}.check(Route("ORD", d), History(), today, 9)
         assertThrows(SlowDownException::class.java) { run(0) }
         // 4 calendars, 2 return calendars, 2 searches, 3 samples.
         for (n in 1..10) {
@@ -223,7 +223,7 @@ class CoreTest {
         }
         assertEquals(300, run(10).board.usual)
         assertFalse(run(11).board.partial)
-        val offline = Checker(Limited(Fake({ 200 }), 5) { IOException("offline") }) {}.check("ORD", d, History(), today, 9)
+        val offline = Checker(Limited(Fake({ 200 }), 5) { IOException("offline") }) {}.check(Route("ORD", d), History(), today, 9)
         assertTrue(offline.stopped is IOException && offline.board.partial)
     }
 
@@ -249,7 +249,7 @@ class CoreTest {
         var posts = 0
         val source = Skiplagged(answers, { if (room-- <= 0) throw SlowDownException(1800, "full", own = true) }) { posts++
             recorded(if ("flights_search" in it) "search" else "calendar") }
-        fun run() = Checker(source) {}.check("ORD", Destination("TYO", plan = Plan(maxStops = 0)), History(), today, 9)
+        fun run() = Checker(source) {}.check(Route("ORD", Destination("TYO", plan = Plan(maxStops = 0))), History(), today, 9)
         assertTrue(run().board.partial)
         assertEquals(5, posts)
         room = 100
@@ -328,7 +328,7 @@ class CoreTest {
         assertEquals(500, r.board.usual)
         assertTrue(r.deal(d))
         assertFalse(r.deal(Destination("RIX", ownReturn = 800)))
-        assertFalse(r.deal(d.withOwn(null)))
+        assertFalse(r.deal(Route("ORD", d).withOwn(null)))
     }
 
     @Test fun saysWhatTheUsualPriceIsBasedOn() {
@@ -345,8 +345,8 @@ class CoreTest {
         val s = Json.read(old)
         val d = s.settings.destinations[0]
         assertEquals(Destination("SEA", 30, 90, plan = Plan(nightsMin = 7, nightsMax = 7)), d)
-        assertEquals(d.boardKey("ORD"), s.boards["SEA"]!!.key)
-        assertEquals("ORD-SEA-n7-s2-h1", d.historyKey("ORD"))
+        assertEquals(Route("ORD", d).boardKey, s.boards["SEA"]!!.key)
+        assertEquals("ORD-SEA-n7-s2-h1", Route("ORD", d).historyKey)
         assertEquals(207, s.boards["SEA"]!!.fare!!.price)
     }
 
@@ -361,6 +361,36 @@ class CoreTest {
         assertEquals(12, s.everyHours)
         // Its history file had one number per day, which is no longer used.
         assertEquals(History(), History.read("""{"calendar":{},"live":{"2026-12-26":800}}"""))
+    }
+
+    @Test fun oneWayFlightsCanGoEitherWayOrBoth() {
+        fun routes(p: Plan) = Destination("SEA", plan = p).routes("ORD").map { "${it.from}>${it.to}" }
+        assertEquals(listOf("ORD>SEA"), routes(Plan()))
+        assertEquals(listOf("SEA>ORD"), routes(Plan(there = false, back = true)))
+        assertEquals(listOf("ORD>SEA", "SEA>ORD"), routes(Plan(back = true)))
+        assertEquals("a return is one trip", listOf("ORD>SEA"), routes(Plan(nightsMin = 5, nightsMax = 9, there = false, back = true)))
+        assertEquals("never nothing", listOf("ORD>SEA"), routes(Plan(there = false)))
+    }
+
+    @Test fun theFlightHomeIsSearchedAndJudgedByItself() {
+        val asked = mutableSetOf<String>()
+        val fake = Fake({ 500 })
+        val source = object : FareSource by fake {
+            override fun calendar(from: String, to: String, around: LocalDate, nights: Int) = fake.calendar(from, to, around, nights).also { asked += "$from>$to n$nights" }
+            override fun search(from: String, to: String, date: LocalDate, nights: Int, plan: Plan) = fake.search(from, to, date, nights, plan).also { asked += "$from>$to n$nights" }
+        }
+        val d = Destination("SEA", ownOneWay = 100, ownBack = 800, plan = Plan(back = true))
+        val (there, back) = d.routes("ORD")
+        val r = Checker(source) {}.check(back, History(), today, 0)
+        assertEquals(setOf("SEA>ORD n0"), asked)
+        assertEquals("SEA" to "ORD", r.board.fare!!.let { it.fromAirport to it.toAirport })
+        assertTrue(Deals.judge(back, r.board).deal)
+        assertFalse(Deals.judge(there, r.board).deal)
+        assertEquals(d.copy(ownBack = 5), back.withOwn(5))
+        assertTrue(there.id != back.id && there.historyKey != back.historyKey && there.boardKey != back.boardKey)
+        // Adding the flight home keeps what is known about the flight there.
+        assertEquals(Route("ORD", Destination("SEA")).boardKey, there.boardKey)
+        assertEquals("SEA", there.id)
     }
 
     @Test fun sonarAlwaysFillsItsScreen() {
